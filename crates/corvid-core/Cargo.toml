@@ -13,4 +13,5 @@ url.workspace = true
 notify.workspace = true
 log.workspace = true
 rand.workspace = true
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }

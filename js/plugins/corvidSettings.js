@@ -6,6 +6,8 @@
 // SPDX-License-Identifier: MIT
 
 const HOST_OPTS = [
+    ["adblock", true, "Block ads",
+        "uBlock Origin's filter lists and scriptlets (plus EasyList/EasyPrivacy) for embeds and other web content, YouTube video ads included. Lists refresh every 12 h through your proxy; your own filters go in ~/.config/corvid/adblock-filters.txt."],
     ["blockTelemetry", true, "Block telemetry requests",
         "Drop requests to Discord's analytics, metrics and crash-report endpoints before they leave corvid."],
     ["hideLocalIps", true, "Hide other network interfaces",

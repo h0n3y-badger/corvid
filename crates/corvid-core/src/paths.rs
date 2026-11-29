@@ -16,6 +16,8 @@ pub struct Paths {
     pub media_cache: PathBuf,
     /// Message logger store ($XDG_CACHE_HOME/corvid/message-log).
     pub msglog_dir: PathBuf,
+    /// Ad blocker lists + compiled engine ($XDG_CACHE_HOME/corvid/adblock).
+    pub adblock_dir: PathBuf,
 }
 
 impl Paths {
@@ -28,6 +30,7 @@ impl Paths {
             asset_cache: cache_dir.join("theme-assets"),
             media_cache: cache_dir.join("media"),
             msglog_dir: cache_dir.join("message-log"),
+            adblock_dir: cache_dir.join("adblock"),
             data_dir,
         }
     }

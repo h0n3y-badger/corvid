@@ -1,6 +1,7 @@
 //! Engine-independent host side of corvid: settings, themes/quick CSS,
 //! privacy filtering and the injected mod bundle.
 
+pub mod adblock;
 pub mod assets;
 pub mod bundle;
 pub mod host;

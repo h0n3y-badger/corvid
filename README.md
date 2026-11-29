@@ -66,6 +66,19 @@ unimplemented). Everything else is kept as small as possible.
     `host.proxy` like theme assets.
   - To clear it: the menu/settings actions above, or quit corvid and delete
     `~/.cache/corvid/message-log/`.
+- **No ads** — uBlock Origin's filter lists (filters, badware, privacy, quick
+  fixes, unbreak) plus EasyList/EasyPrivacy, matched by Brave's adblock-rust
+  engine in the host. Ad and tracker requests from embeds and other web
+  content are cancelled (or answered with uBO's harmless stand-ins), and
+  framed pages such as YouTube embeds get uBO's scriptlets and element-hiding
+  CSS ahead of their own scripts, which is what removes YouTube's video ads.
+  Discord's own requests from Discord's page are never filtered. Lists are
+  downloaded through `host.proxy` into `~/.cache/corvid/adblock/` and
+  refreshed every 12 h; the compiled engine is cached there (loads in a few
+  ms). The scriptlets (`adblock-resources.json`) come from uBO's latest
+  release at install time. Your own filters, uBO syntax:
+  `~/.config/corvid/adblock-filters.txt` (applied at the next start).
+  `host.adblock: false` turns it off.
 - **Themes + custom CSS** — drop BetterDiscord-style `.css` files in
   `~/.config/corvid/themes/`, toggle them in settings; quick CSS in
   `~/.config/corvid/quick.css`. Both hot-reload on save. Remote `@import`s and
@@ -95,7 +108,7 @@ unimplemented). Everything else is kept as small as possible.
 
 ## Build / install
 
-Needs Rust (2024 edition), node (for the patch check), ffmpeg at runtime (video/GIF
+Needs Rust (2024 edition), node (patch check, uBO scriptlet conversion), ffmpeg at runtime (video/GIF
 playback) and a CEF 156.0.26
 linux64 distribution at `CEF_PATH` (cef-rs's `export-cef-dir` tool makes
 one).
@@ -115,6 +128,12 @@ CEF_PATH=~/.local/share/cef scripts/install.sh   # tests, release build, install
 - Live, read-only checks in the real client (send nothing):
   `corvid --smoke-js=tests/live-plugins.js`, `tests/live-fakenitro.js`,
   `tests/live-settings-entry.js`; `tests/themes.sh`; `tests/bench.sh`.
+- `tests/adblock.sh [bin] [video ids]` — YouTube embeds framed by discord.com
+  (scratch profile, no login), blocker off then on: ad keys in the player
+  response, ad shown, playback. `tests/adblock-inject.sh` — the HTML
+  rewriting against a local server (no `<script>`, late script, split tag
+  under a nonce CSP). `cargo test -p corvid-core --release real_lists --
+  --ignored` with `CORVID_ADBLOCK_TEST_DIR` = real lists + resources.json.
 - `tests/media.sh` — H.264/AAC samples from a local server: short clip
   (complete file + seek), long video (streamed), cached replay (seek).
 - WebRTC probes on a Discord origin:
@@ -132,3 +151,18 @@ code, with every patch derived from Discord's own web build.
 
 corvid is not affiliated with Discord. Client mods break Discord's Terms of
 Service; use at your own risk.
+
+Third-party code and data used by the ad blocker:
+
+- [adblock-rust](https://github.com/brave/adblock-rust) (Brave), a Rust
+  dependency used unmodified from crates.io, is MPL-2.0
+  ([LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)). MPL is per-file
+  copyleft: it covers adblock-rust's files, not corvid's. If you distribute
+  a corvid binary, include that license and point to adblock-rust's source
+  (its crates.io/GitHub release is enough).
+- The filter lists (uBlock Origin's: GPL-3.0; EasyList/EasyPrivacy: GPL-3.0
+  or CC BY-SA 3.0) and uBlock Origin's scriptlets (GPL-3.0) are data that
+  corvid downloads (lists) or install.sh converts (scriptlets) on your
+  machine. None of it is compiled into corvid or kept in this repository.
+  `scripts/ublock-resources.mjs` is corvid's own (MIT) converter.
+- Its other new dependencies are MIT and/or Apache-2.0.

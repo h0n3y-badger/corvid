@@ -18,7 +18,7 @@ use std::{
 };
 
 use cef::*;
-use corvid_core::{Host, Paths, Ui, bundle, media, privacy};
+use corvid_core::{Host, Paths, Ui, adblock, bundle, media, privacy};
 use serde_json::{Value, json};
 
 use crate::{Options, ms};
@@ -116,6 +116,8 @@ struct Shared {
     skip_config_push: AtomicBool,
     /// H.264/HEVC/AAC → WebM for media elements (None = off).
     media: Option<media::Transcoder>,
+    /// uBO-list ad blocker (None = host.adblock off).
+    adblock: Option<Arc<adblock::AdBlock>>,
 }
 
 impl Shared {
@@ -442,11 +444,11 @@ wrap_request_handler! {
         fn resource_request_handler(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _is_navigation: i32,
             _is_download: i32,
-            _request_initiator: Option<&CefString>,
+            request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut i32>,
         ) -> Option<ResourceRequestHandler> {
             let request = request?;
@@ -465,6 +467,33 @@ wrap_request_handler! {
                     };
                     let kind = if audio { media::Kind::Audio } else { media::Kind::Video };
                     return Some(MediaRequest::new(self.shared.clone(), kind, src));
+                }
+            }
+            // Ads: never the main frame (always Discord, or a test page).
+            if let Some(ab) = self.shared.adblock.as_ref().filter(|_| rtype != ResourceType::MAIN_FRAME) {
+                let url = us(&request.url());
+                // The page making the request: the initiator's origin, else
+                // the frame's URL, else the referrer.
+                let source = request_initiator
+                    .map(|s| s.to_string())
+                    .filter(|s| is_web(s))
+                    .or_else(|| frame.as_ref().map(|f| us(&f.url())).filter(|s| is_web(s)))
+                    .unwrap_or_else(|| us(&request.referrer_url()));
+                match ab.check(&url, &source, ab_type(rtype)) {
+                    adblock::Verdict::Allow => {}
+                    adblock::Verdict::Block => {
+                        log::debug!("adblock: blocked {url} (from {source})");
+                        return Some(AdBlocked::new());
+                    }
+                    adblock::Verdict::Redirect { mime, body } => {
+                        log::debug!("adblock: redirected {url} -> {mime} stand-in");
+                        return Some(AdRedirect::new(mime, Arc::new(body)));
+                    }
+                }
+                if rtype == ResourceType::SUB_FRAME
+                    && let Some(script) = ab.page_script(&url)
+                {
+                    return Some(AdInjectDoc::new(script));
                 }
             }
             if self.shared.media.as_ref().is_some_and(|t| t.enabled()) && rtype == ResourceType::MEDIA {
@@ -564,6 +593,225 @@ wrap_resource_handler! {
     }
 }
 
+
+// ---------------------------------------------------------------- ad blocking
+
+/// CEF resource type → adblock-rust request type.
+fn ab_type(t: ResourceType) -> &'static str {
+    match t {
+        ResourceType::MAIN_FRAME | ResourceType::NAVIGATION_PRELOAD_MAIN_FRAME => "document",
+        ResourceType::SUB_FRAME | ResourceType::NAVIGATION_PRELOAD_SUB_FRAME => "subdocument",
+        ResourceType::STYLESHEET => "stylesheet",
+        ResourceType::SCRIPT | ResourceType::WORKER | ResourceType::SHARED_WORKER | ResourceType::SERVICE_WORKER => "script",
+        ResourceType::IMAGE | ResourceType::FAVICON => "image",
+        ResourceType::FONT_RESOURCE => "font",
+        ResourceType::OBJECT | ResourceType::PLUGIN_RESOURCE => "object",
+        ResourceType::MEDIA => "media",
+        ResourceType::XHR => "xhr",
+        ResourceType::PING => "ping",
+        ResourceType::CSP_REPORT => "csp_report",
+        _ => "other",
+    }
+}
+
+// A request a filter blocked: cancelled before it leaves (net::ERR_ABORTED,
+// as uBO's blocks look to a page).
+wrap_resource_request_handler! {
+    struct AdBlocked {}
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            ReturnValue::CANCEL
+        }
+    }
+}
+
+// `$redirect` filters: the page gets uBO's harmless stand-in (noop.js,
+// 1x1.gif, google-ima.js, …) so it doesn't break on a missing script.
+wrap_resource_request_handler! {
+    struct AdRedirect {
+        mime: String,
+        body: Arc<Vec<u8>>,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            ReturnValue::CONTINUE
+        }
+
+        fn resource_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+        ) -> Option<ResourceHandler> {
+            Some(BodyReply::new(self.mime.clone(), self.body.clone(), Arc::new(Mutex::new(0))))
+        }
+    }
+}
+
+wrap_resource_handler! {
+    struct BodyReply {
+        mime: String,
+        body: Arc<Vec<u8>>,
+        pos: Arc<Mutex<usize>>,
+    }
+
+    impl ResourceHandler {
+        fn open(
+            &self,
+            _request: Option<&mut Request>,
+            handle_request: Option<&mut i32>,
+            _callback: Option<&mut Callback>,
+        ) -> i32 {
+            if let Some(h) = handle_request {
+                *h = 1;
+            }
+            1
+        }
+
+        fn response_headers(
+            &self,
+            response: Option<&mut Response>,
+            response_length: Option<&mut i64>,
+            _redirect_url: Option<&mut CefString>,
+        ) {
+            if let Some(r) = response {
+                r.set_status(200);
+                r.set_status_text(Some(&cs("OK")));
+                r.set_mime_type(Some(&cs(&self.mime)));
+                r.set_header_by_name(Some(&cs("Access-Control-Allow-Origin")), Some(&cs("*")), 1);
+            }
+            if let Some(l) = response_length {
+                *l = self.body.len() as i64;
+            }
+        }
+
+        fn read(
+            &self,
+            data_out: *mut u8,
+            bytes_to_read: i32,
+            bytes_read: Option<&mut i32>,
+            _callback: Option<&mut ResourceReadCallback>,
+        ) -> i32 {
+            let Some(out) = bytes_read else { return 0 };
+            let mut pos = self.pos.lock().unwrap();
+            let n = (self.body.len() - *pos).min(bytes_to_read.max(0) as usize);
+            if n == 0 || data_out.is_null() {
+                *out = 0;
+                return 0;
+            }
+            // SAFETY: CEF hands us a buffer of bytes_to_read bytes.
+            unsafe { std::ptr::copy_nonoverlapping(self.body[*pos..].as_ptr(), data_out, n) };
+            *pos += n;
+            *out = n as i32;
+            1
+        }
+    }
+}
+
+// A framed third-party document (YouTube embed, …) with uBO scriptlets /
+// element hiding for it: the HTML is rewritten to run them first.
+wrap_resource_request_handler! {
+    struct AdInjectDoc {
+        script: String,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            ReturnValue::CONTINUE
+        }
+
+        fn resource_response_filter(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            response: Option<&mut Response>,
+        ) -> Option<ResponseFilter> {
+            let response = response?;
+            let mime = us(&response.mime_type()).to_ascii_lowercase();
+            if mime != "text/html" && mime != "application/xhtml+xml" {
+                return None;
+            }
+            if let Some(r) = request {
+                log::debug!("adblock: injecting into {}", us(&r.url()).split('?').next().unwrap_or(""));
+            }
+            // All CSP headers: sites send several (YouTube: three, the nonce
+            // in the last), and header_by_name only returns the first.
+            let mut headers = CefStringMultimap::new();
+            response.header_map(Some(&mut headers));
+            let nonce = headers
+                .into_iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+                .flat_map(|(_, v)| v)
+                .find_map(|v| adblock::csp_nonce(&v));
+            let inj = adblock::Injector::new(self.script.clone(), nonce);
+            Some(AdInjectFilter::new(Arc::new(Mutex::new((inj, Vec::new())))))
+        }
+    }
+}
+
+// state: the injector and output not yet handed to CEF.
+wrap_response_filter! {
+    struct AdInjectFilter {
+        state: Arc<Mutex<(adblock::Injector, Vec<u8>)>>,
+    }
+
+    impl ResponseFilter {
+        fn init_filter(&self) -> i32 {
+            1
+        }
+
+        fn filter(
+            &self,
+            data_in: Option<&mut Vec<u8>>,
+            data_in_read: Option<&mut usize>,
+            data_out: Option<&mut Vec<u8>>,
+            data_out_written: Option<&mut usize>,
+        ) -> ResponseFilterStatus {
+            let mut st = self.state.lock().unwrap();
+            let (inj, pending) = &mut *st;
+            let input: &[u8] = data_in.as_deref().map_or(&[], |v| v.as_slice());
+            if let Some(r) = data_in_read {
+                *r = input.len();
+            }
+            // CEF has no end-of-body call (an empty input only follows a full
+            // output buffer), so the injector never holds more than a cut-off
+            // first tag; an empty call flushes that just in case.
+            let produced = if input.is_empty() { inj.finish() } else { inj.push(input) };
+            pending.extend(produced);
+            let mut n = 0;
+            if let Some(out) = data_out {
+                n = out.len().min(pending.len());
+                out[..n].copy_from_slice(&pending[..n]);
+                pending.drain(..n);
+            }
+            if let Some(w) = data_out_written {
+                *w = n;
+            }
+            if pending.is_empty() { ResponseFilterStatus::DONE } else { ResponseFilterStatus::NEED_MORE_DATA }
+        }
+    }
+}
 /// What a media request is answered with.
 #[derive(Clone)]
 enum MediaSrc {
@@ -1539,6 +1787,12 @@ pub fn run(opts: Options, paths: Paths, listener: Option<UnixListener>) -> Resul
             .options
             .transcode_media
             .then(|| media::Transcoder::new(paths.media_cache.clone(), &effective_proxy(&host.options.proxy))),
+        adblock: host.options.adblock.then(|| {
+            let own = Some(paths.data_dir.join("adblock-filters.txt"));
+            let ab = adblock::AdBlock::new(paths.adblock_dir.clone(), adblock_resources(), own, &effective_proxy(&host.options.proxy));
+            ab.start();
+            ab
+        }),
     });
     host.set_ui(Arc::new(CefUi { shared: Arc::downgrade(&shared) }));
     let watcher = host.watch().map_err(|e| log::warn!("theme watcher: {e}")).ok();
@@ -1598,6 +1852,15 @@ pub fn run(opts: Options, paths: Paths, listener: Option<UnixListener>) -> Resul
 
 /// The proxy Chromium will use: a --proxy-server on the command line wins
 /// over settings (configure_switches), and ffmpeg must follow the same one.
+/// uBO scriptlets for the ad blocker: $CORVID_ADBLOCK_RESOURCES, else
+/// adblock-resources.json next to the binary (scripts/install.sh makes it).
+fn adblock_resources() -> Option<std::path::PathBuf> {
+    let p = std::env::var_os("CORVID_ADBLOCK_RESOURCES").map(std::path::PathBuf::from).or_else(|| {
+        std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("adblock-resources.json")))
+    })?;
+    p.exists().then_some(p)
+}
+
 fn effective_proxy(configured: &str) -> String {
     let mut args = std::env::args();
     while let Some(a) = args.next() {

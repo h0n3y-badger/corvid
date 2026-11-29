@@ -29,6 +29,18 @@ cargo build --release -p corvid --manifest-path "$repo/Cargo.toml"
 echo "== installing to $prefix"
 install -d "$prefix/locales"
 install -m 755 "$repo/target/release/corvid" "$prefix/corvid"
+
+# Ad blocker scriptlets: uBlock Origin's, from its latest release, converted
+# to adblock-rust's format (filter lists are fetched by corvid itself). A
+# failed fetch keeps the previous copy.
+echo "== uBlock Origin scriptlets"
+if ! "$repo/scripts/ublock-resources.sh" "$prefix/adblock-resources.json"; then
+    if [[ -f $prefix/adblock-resources.json ]]; then
+        echo "!! couldn't update uBO scriptlets; keeping the installed copy" >&2
+    else
+        echo "!! no uBO scriptlets: YouTube ads will NOT be removed until this succeeds" >&2
+    fi
+fi
 install -m 644 "$repo/LICENSE" "$prefix/LICENSE"
 install -d "$prefix/LICENSES"
 install -m 644 "$repo"/LICENSES/* "$prefix/LICENSES/"
