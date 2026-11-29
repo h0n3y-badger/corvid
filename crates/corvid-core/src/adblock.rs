@@ -134,31 +134,39 @@ fn js_string(s: &str) -> String {
 
 impl AdBlock {
     /// `dir`: list/engine cache. `resources`: uBO scriptlets (resources.json).
-    /// Loads a cached engine synchronously (fast); call [`AdBlock::start`] to
-    /// fetch/refresh lists in the background. `user_list`: the user's own
+    /// Nothing is loaded here; [`AdBlock::start`] loads the engine and keeps
+    /// the lists fresh in the background. `user_list`: the user's own
     /// filters; edits apply at the next start.
     pub fn new(dir: PathBuf, resources: Option<PathBuf>, user_list: Option<PathBuf>, proxy: &str) -> Arc<Self> {
-        let me = Arc::new(Self { engine: RwLock::new(None), dir, resources, user_list, route: route(proxy) });
-        let t = std::time::Instant::now();
-        let cached = if me.user_list_changed() { Err("own filters changed".into()) } else { me.load_cached() };
-        match cached {
-            Ok(e) => {
-                me.install(e);
-                log::info!("adblock: cached engine loaded in {} ms", t.elapsed().as_millis());
-            }
-            Err(e) => log::info!("adblock: no cached engine ({e}); building in the background"),
-        }
-        me
+        Arc::new(Self { engine: RwLock::new(None), dir, resources, user_list, route: route(proxy) })
     }
 
-    /// Background thread: build from cached lists if needed, refresh stale
-    /// lists now and every [`REFRESH`].
+    /// Load the cached engine (8-34 ms: deserialize + uBO resources), or
+    /// build one from cached lists.
+    fn load(&self) {
+        let t = std::time::Instant::now();
+        let cached = if self.user_list_changed() { Err("own filters changed".into()) } else { self.load_cached() };
+        match cached {
+            Ok(e) => {
+                self.install(e);
+                log::info!("adblock: cached engine loaded in {} ms", t.elapsed().as_millis());
+            }
+            Err(e) => {
+                log::info!("adblock: no cached engine ({e})");
+                if self.lists_present() {
+                    self.rebuild();
+                }
+            }
+        }
+    }
+
+    /// Background thread: load the engine (off the startup path: until it's
+    /// in, requests pass, and those are Discord's own, which are never
+    /// filtered anyway), then refresh stale lists now and every [`REFRESH`].
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
         let _ = std::thread::Builder::new().name("corvid-adblock".into()).spawn(move || {
-            if me.engine().is_none() && me.lists_present() {
-                me.rebuild();
-            }
+            me.load();
             loop {
                 if me.stale() {
                     match me.fetch_lists() {

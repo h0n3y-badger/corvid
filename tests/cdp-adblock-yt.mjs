@@ -59,6 +59,7 @@ const probe = `(() => {
         title: r?.videoDetails?.title,
         adKeys: r ? ["adPlacements", "playerAds", "adSlots", "adBreakHeartbeatParams"].filter(k => k in r) : null,
         playability: r?.playabilityStatus?.status,
+        cookies: document.cookie.split(";").filter(Boolean).map(c => c.split("=")[0].trim()),
     };
 })()`;
 const samples = [];
@@ -68,6 +69,12 @@ for (let i = 0; i < Number(secs) * 2; i++) {
     await ev(`document.getElementById("movie_player")?.getPlayerState?.() === 5 || document.getElementById("movie_player")?.getPlayerState?.() === -1 ? document.getElementById("movie_player").playVideo() : 0`);
     samples.push(await ev(probe));
 }
+// Cookies the browser stored for YouTube/Google (HttpOnly ones included):
+// none while third-party cookies are blocked.
+const bws = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl;
+const b = await connect(bws);
+const jar = (await b.send("Storage.getCookies")).cookies ?? [];
+const thirdParty = jar.filter(c => /youtube\.com|google\.com|doubleclick\.net|ytimg\.com/.test(c.domain)).map(c => c.domain + ":" + c.name + (c.partitionKey ? "@" + (c.partitionKey.topLevelSite ?? JSON.stringify(c.partitionKey)) : ""));
 const last = samples.at(-1) ?? {};
 console.log(JSON.stringify({
     video,
@@ -78,5 +85,8 @@ console.log(JSON.stringify({
     everAdShowing: samples.some(s => s?.adShowing),
     played: samples.some(s => s?.time > 1),
     finalTime: last.time,
+    // third-party cookies are blocked: the framed YouTube page sees none
+    cookies: last.cookies,
+    cookieJar: thirdParty,
 }));
 process.exit(0);

@@ -13,6 +13,11 @@
 //   has answered which logged messages fall in that page (and which seen
 //   messages vanished while corvid was closed), inserts them, and lets the
 //   action through: the store commits one complete page, no flicker.
+// - Only messages that were on screen count as seen. Incoming and loaded
+//   messages wait in `unseen` until their row renders (rowClass), and only
+//   then go to the host's seen cache, which is also what starts audio/video
+//   downloads. A delete or edit of a message not shown this session is logged
+//   only if the host saw it in an earlier session.
 // SPDX-License-Identifier: MIT
 (() => {
 const { webpack } = corvid;
@@ -28,6 +33,15 @@ let interceptorOn = false;
 /** Ids whose delete/update the store patch handled during the current dispatch. */
 const handledNow = new Set();
 let seenQueue = [];
+/** Messages that reached the store but haven't rendered yet: id → slim copy.
+ *  Bounded; the oldest entries go first. */
+const unseen = new Map();
+const MAX_UNSEEN = 20000;
+/** MessageRecords that have rendered. Records are immutable (a change makes a
+ *  new one), so onStoreUpdate carries the mark over. */
+const shown = new WeakSet();
+/** Ids whose record had rendered before the update the store patch just handled. */
+const shownNow = new Set();
 let seenTimer = 0;
 let ctxMsg = null, ctxChannel = null;
 /** Rendered edit history per `corvidLog.edits` array. The arrays are never
@@ -319,7 +333,8 @@ const p = corvid.definePlugin({
         const rec = cm.get(id);
         if (action.corvidRemove || !this.started || !this.settings.store.logDeletes || !rec) return cm.remove(id);
         if (this.isDeleted(rec)) { handledNow.add(id); return cm; }
-        if ((action.local && rec.state !== SENT) || !this.wanted(rec, action.channelId)) return cm.remove(id);
+        // Never on screen: remove it; the flux handler still logs it if the host saw it before.
+        if ((action.local && rec.state !== SENT) || !shown.has(rec) || !this.wanted(rec, action.channelId)) return cm.remove(id);
         handledNow.add(id);
         const at = now();
         this.flushSeen();
@@ -332,7 +347,7 @@ const p = corvid.definePlugin({
         const keep = [], drop = [];
         for (const id of list) {
             const rec = cm.get(id);
-            if (rec && !this.isDeleted(rec) && this.wanted(rec, action.channelId)) keep.push(id);
+            if (rec && !this.isDeleted(rec) && shown.has(rec) && this.wanted(rec, action.channelId)) keep.push(id);
             else if (rec && this.isDeleted(rec)) handledNow.add(id);
             else drop.push(id);
         }
@@ -352,18 +367,22 @@ const p = corvid.definePlugin({
         if (!this.started) return next;
         handledNow.add(old.id);
         if (this.isDeleted(old)) return old;  // frozen as it was when deleted
+        const wasShown = shown.has(old);
+        if (wasShown) shownNow.add(old.id);
         let log = old.corvidLog;
         const s = this.settings.store;
         const edited = raw && typeof raw.content === "string" && raw.content !== old.content && raw.edited_timestamp != null
             && (old.editedTimestamp == null || Date.parse(raw.edited_timestamp) > +new Date(old.editedTimestamp));
-        if (edited && s.logEdits && this.wanted(old, old.channel_id)) {
+        if (edited && wasShown && s.logEdits && this.wanted(old, old.channel_id)) {
             const at = Date.parse(raw.edited_timestamp) || now();
             const max = Math.max(1, Math.round(s.maxEdits));
             const edits = [...(log?.edits ?? []), { content: old.content, replacedAt: at }].slice(-max);
             log = { ...log, edits };
             this.host("edit", { channelId: old.channel_id, id: old.id, content: old.content, at, max });
         }
-        return log && next.corvidLog !== log ? next.set("corvidLog", log) : next;
+        const out = log && next.corvidLog !== log ? next.set("corvidLog", log) : next;
+        if (wasShown) shown.add(out);
+        return out;
     },
 
     /** Apply `fn(record)` to one message in the store and re-render. */
@@ -381,29 +400,36 @@ const p = corvid.definePlugin({
     flux: {
         MESSAGE_CREATE({ channelId, message, optimistic, isPushNotification }) {
             if (optimistic || isPushNotification || !message || message.state === "SENDING") return;
-            this.queueSeen(message, channelId);
+            this.noteUnseen(message, channelId, false);
         },
         MESSAGE_UPDATE({ message }) {
             if (!message?.id) return;
-            const handled = handledNow.delete(message.id);
+            handledNow.delete(message.id);
+            const wasShown = shownNow.delete(message.id);
             const full = message.author && typeof message.content === "string";
-            if (handled || !full) { if (full) this.queueSeen(message); return; }
-            // Not loaded here: the previous content can only come from the seen cache.
+            if (!full) return;
+            if (wasShown) { this.queueSeen(message); return; }
+            if (unseen.has(message.id)) this.noteUnseen(message, null, true);
+            // Not shown this session: only a copy seen earlier knows the previous
+            // content, and only then is the new version worth keeping.
             const s = this.settings.store;
-            if (!s.logEdits || message.edited_timestamp == null || !this.wanted(message)) { this.queueSeen(message); return; }
+            if (!s.logEdits || message.edited_timestamp == null || !this.wanted(message)) return;
             this.flushSeen();
             this.host("lookup", { channelId: message.channel_id, ids: [message.id] }).then(list => {
                 const old = list?.[0];
-                if (old && old.content !== message.content && (old.edited_timestamp == null || Date.parse(message.edited_timestamp) > Date.parse(old.edited_timestamp)))
+                if (!old) return;
+                if (old.content !== message.content && (old.edited_timestamp == null || Date.parse(message.edited_timestamp) > Date.parse(old.edited_timestamp)))
                     this.host("edit", { channelId: message.channel_id, id: message.id, content: old.content, at: Date.parse(message.edited_timestamp) || now(), max: Math.round(s.maxEdits) });
                 this.queueSeen(message);
             });
         },
         MESSAGE_DELETE({ id, channelId, local, corvidRemove }) {
+            unseen.delete(id);
             if (handledNow.delete(id) || corvidRemove || local) return;
             this.logUnloaded(channelId, [id]);
         },
         MESSAGE_DELETE_BULK({ ids: list, channelId }) {
+            for (const id of list ?? []) unseen.delete(id);
             const rest = (list ?? []).filter(id => !handledNow.delete(id));
             if (rest.length) this.logUnloaded(channelId, rest);
         },
@@ -420,6 +446,29 @@ const p = corvid.definePlugin({
         });
     },
 
+    /** Keep a copy of a message that may render later (see markShown). Live
+     *  messages for channels the store hasn't loaded are dropped (the store
+     *  ignores them too; a later page brings them back). */
+    noteUnseen(m, channelId, force) {
+        const ch = channelId ?? m.channel_id;
+        if (!force) {
+            const cm = store("MessageStore")?.getMessages?.(ch);
+            if (cm && !cm.ready) return;
+        }
+        const s = slimRaw(channelId && !m.channel_id ? { ...m, channel_id: channelId } : m);
+        if (!s || (s.flags & EPHEMERAL)) return;
+        unseen.delete(s.id);
+        unseen.set(s.id, s);
+        if (unseen.size > MAX_UNSEEN) unseen.delete(unseen.keys().next().value);
+    },
+    /** A message row rendered: from now on the message counts as seen. */
+    markShown(m) {
+        shown.add(m);
+        const s = unseen.get(m.id);
+        if (!s) return;
+        unseen.delete(m.id);
+        this.queueSeen(s);
+    },
     queueSeen(m, channelId) {
         const s = slimRaw(channelId && !m.channel_id ? { ...m, channel_id: channelId } : m);
         if (!s || (s.flags & EPHEMERAL)) return;
@@ -463,11 +512,13 @@ const p = corvid.definePlugin({
         const timer = setTimeout(() => { corvid.warn("MessageLogger: host slow, page shown without log"); release(); }, PAGE_TIMEOUT_MS);
         const s = this.settings.store;
         const msgs = Array.isArray(a.messages) ? a.messages : [];
+        for (const m of msgs) this.noteUnseen(m, a.channelId, true);
         this.flushSeen();
         this.host("page", {
             channelId: a.channelId,
             messages: msgs.map(slimRaw).filter(Boolean),
             detect: !!s.detectOfflineDeletes && msgs.length >= 2,
+            record: false,  // rows go to `seen` as they render
             openBefore: !a.hasMoreBefore && !a.isAfter,
             openAfter: !a.hasMoreAfter && !a.isBefore,
         }).then(r => {
@@ -521,6 +572,7 @@ const p = corvid.definePlugin({
 
     // ------------------------------------------------------------ rendering
     rowClass(m) {
+        if (m && !shown.has(m)) this.markShown(m);
         if (!this.isDeleted(m)) return NO_CLASS;
         return { "corvid-ml-deleted": true, "corvid-ml-text": this.settings.store.deleteStyle !== "overlay" };
     },

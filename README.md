@@ -79,6 +79,16 @@ unimplemented). Everything else is kept as small as possible.
   release at install time. Your own filters, uBO syntax:
   `~/.config/corvid/adblock-filters.txt` (applied at the next start).
   `host.adblock: false` turns it off.
+- **No Discord ads** (NoAds plugin + `host.blockPromotions`, both on by
+  default) — no Quests, Orbs, Nitro/Shop/Quests entries in the DM list, gift
+  button, Nitro and Server Boost settings pages, Nitro/boost upsells in
+  pickers and profiles, promo banners, nag bars or trial/discount offers.
+  Discord's ad endpoints (Quests and their ad decisions, Orbs, promotions,
+  offers, upsell surveys, the ads API) are answered locally with empty
+  answers, so Discord gets no ad requests from you; every promotional entry
+  of Discord's dismissible-content system (~250 banners, tooltips and upsell
+  popups) counts as already dismissed; the remaining entry points are hidden
+  with CSS. Billing, Subscriptions and Gift Inventory stay.
 - **Themes + custom CSS** — drop BetterDiscord-style `.css` files in
   `~/.config/corvid/themes/`, toggle them in settings; quick CSS in
   `~/.config/corvid/quick.css`. Both hot-reload on save. Remote `@import`s and
@@ -91,6 +101,11 @@ unimplemented). Everything else is kept as small as possible.
     session-recording and ad-tracking hosts).
   - No crash reporter, no component updater, no Google services, no
     spellcheck dictionary downloads, `Accept-Language: en-US,en`.
+  - Chromium's ad APIs are off (Topics, Protected Audience/FLEDGE, Attribution
+    Reporting, Shared Storage, fenced frames). Embeds' cookies are
+    partitioned under discord.com (no cross-site tracking) and deleted at
+    every start, so YouTube & co. can't recognise you across sessions;
+    Discord's own cookies stay.
   - WebRTC only uses the default route (no VPN/Yggdrasil/Docker addresses).
   - ClearURLs strips tracking parameters from links you send (built-in rules,
     no downloads). Optional: SilentTyping, AnonymiseFileNames.
@@ -132,7 +147,8 @@ CEF_PATH=~/.local/share/cef scripts/install.sh   # tests, release build, install
   (scratch profile, no login), blocker off then on: ad keys in the player
   response, ad shown, playback. `tests/adblock-inject.sh` — the HTML
   rewriting against a local server (no `<script>`, late script, split tag
-  under a nonce CSP). `cargo test -p corvid-core --release real_lists --
+  under a nonce CSP). `tests/cookie-sweep.sh` — embed cookies are gone after
+  a restart. `cargo test -p corvid-core --release real_lists --
   --ignored` with `CORVID_ADBLOCK_TEST_DIR` = real lists + resources.json.
 - `tests/media.sh` — H.264/AAC samples from a local server: short clip
   (complete file + seek), long video (streamed), cached replay (seek).

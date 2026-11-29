@@ -487,7 +487,7 @@ wrap_request_handler! {
                     }
                     adblock::Verdict::Redirect { mime, body } => {
                         log::debug!("adblock: redirected {url} -> {mime} stand-in");
-                        return Some(AdRedirect::new(mime, Arc::new(body)));
+                        return Some(LocalReply::new(200, mime, Arc::new(body)));
                     }
                 }
                 if rtype == ResourceType::SUB_FRAME
@@ -502,10 +502,16 @@ wrap_request_handler! {
                     return Some(MediaRequest::new(self.shared.clone(), kind, MediaSrc::Transcode));
                 }
             }
+            let url = us(&request.url());
+            if self.shared.host.options.block_promotions
+                && let Some(r) = privacy::promo_reply(&url, &us(&request.method()))
+            {
+                log::debug!("ad endpoint answered locally ({}): {url}", r.status);
+                return Some(LocalReply::new(r.status, "application/json".into(), Arc::new(r.body.as_bytes().to_vec())));
+            }
             if !self.shared.host.options.block_telemetry {
                 return None;
             }
-            let url = us(&request.url());
             privacy::is_telemetry(&url).then(|| {
                 log::debug!("telemetry answered locally: {url}");
                 TelemetrySink::new()
@@ -632,10 +638,12 @@ wrap_resource_request_handler! {
     }
 }
 
-// `$redirect` filters: the page gets uBO's harmless stand-in (noop.js,
-// 1x1.gif, google-ima.js, …) so it doesn't break on a missing script.
+// A response made up locally: uBO's harmless stand-ins for `$redirect`
+// filters (noop.js, 1x1.gif, …), so a page doesn't break on a missing
+// script, and the empty answers for Discord's ad endpoints.
 wrap_resource_request_handler! {
-    struct AdRedirect {
+    struct LocalReply {
+        status: u16,
         mime: String,
         body: Arc<Vec<u8>>,
     }
@@ -657,13 +665,14 @@ wrap_resource_request_handler! {
             _frame: Option<&mut Frame>,
             _request: Option<&mut Request>,
         ) -> Option<ResourceHandler> {
-            Some(BodyReply::new(self.mime.clone(), self.body.clone(), Arc::new(Mutex::new(0))))
+            Some(BodyReply::new(self.status, self.mime.clone(), self.body.clone(), Arc::new(Mutex::new(0))))
         }
     }
 }
 
 wrap_resource_handler! {
     struct BodyReply {
+        status: u16,
         mime: String,
         body: Arc<Vec<u8>>,
         pos: Arc<Mutex<usize>>,
@@ -689,7 +698,7 @@ wrap_resource_handler! {
             _redirect_url: Option<&mut CefString>,
         ) {
             if let Some(r) = response {
-                r.set_status(200);
+                r.set_status(self.status as i32);
                 r.set_status_text(Some(&cs("OK")));
                 r.set_mime_type(Some(&cs(&self.mime)));
                 r.set_header_by_name(Some(&cs("Access-Control-Allow-Origin")), Some(&cs("*")), 1);
@@ -1422,6 +1431,65 @@ fn quiet_prefs() {
         set(&ctx, "search.suggest_enabled", b(false));
         // No DNS prefetch / preconnect for links in messages.
         set(&ctx, "net.network_prediction_options", i(2));
+        // Block third-party cookies. This Chromium already keeps embeds'
+        // cookies partitioned under discord.com (checked 11-29); this makes
+        // it explicit. Their per-partition IDs are cleared at startup
+        // (clear_foreign_cookies).
+        set(&ctx, "profile.cookie_controls_mode", i(1));
+        // Chromium's ad APIs (Topics, Protected Audience, ad measurement)
+        // off; the features are disabled as well (configure_switches).
+        for p in ["privacy_sandbox.m1.topics_enabled", "privacy_sandbox.m1.fledge_enabled", "privacy_sandbox.m1.ad_measurement_enabled"] {
+            set(&ctx, p, b(false));
+        }
+    }
+}
+
+/// Domains whose cookies survive a restart: Discord's own (login session,
+/// Cloudflare clearance). Everything else, i.e. what embeds and captchas set
+/// (YouTube's VISITOR_INFO1_LIVE, Google's, Spotify's, …), is deleted at
+/// startup, so those sites can't recognise you from one session to the next.
+/// (Third-party cookies are already partitioned under discord.com.)
+const KEEP_COOKIE_DOMAINS: &[&str] = &["discord.com", "discordapp.com", "discordapp.net", "discord.gg", "discord.media"];
+
+fn keep_cookie(domain: &str) -> bool {
+    let d = domain.trim_start_matches('.').to_ascii_lowercase();
+    KEEP_COOKIE_DOMAINS
+        .iter()
+        .any(|k| d == *k || (d.ends_with(k) && d.as_bytes().get(d.len() - k.len() - 1) == Some(&b'.')))
+}
+
+wrap_cookie_visitor! {
+    struct ForeignCookieSweeper {
+        deleted: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            count: i32,
+            total: i32,
+            delete_cookie: Option<&mut i32>,
+        ) -> i32 {
+            if let (Some(c), Some(del)) = (cookie, delete_cookie)
+                && !keep_cookie(&c.domain.to_string())
+            {
+                *del = 1;
+                self.deleted.fetch_add(1, Ordering::Relaxed);
+            }
+            if count + 1 == total {
+                log::info!("cookies: {} of {total} from non-Discord sites deleted", self.deleted.load(Ordering::Relaxed));
+            }
+            1
+        }
+    }
+}
+
+fn clear_foreign_cookies() {
+    let Some(cm) = cookie_manager_get_global_manager(None) else { return };
+    let mut v = ForeignCookieSweeper::new(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    if cm.visit_all_cookies(Some(&mut v)) == 0 {
+        log::warn!("cookies: couldn't visit the cookie store");
     }
 }
 
@@ -1441,6 +1509,7 @@ wrap_browser_process_handler! {
             let origins: Vec<String> = DISCORD_HOSTS.iter().map(|h| format!("https://{h}/")).collect();
             grant_capture(&origins);
             quiet_prefs();
+            clear_foreign_cookies();
             let mut client = CorvidClient::new(shared.clone());
 
             // The renderer can't read files: hand it everything up front.
@@ -1631,6 +1700,17 @@ fn configure_switches(cl: &mut CommandLine, o: &corvid_core::settings::HostOptio
         // the net log) that get error/CSP reports from this client.
         "Reporting",
         "NetworkErrorLogging",
+        // Chromium's built-in ad targeting/measurement APIs, usable by any
+        // embed: Topics, Protected Audience (FLEDGE, interest groups),
+        // Attribution Reporting, Shared Storage, fenced frames (ad slots).
+        "BrowsingTopics",
+        "Fledge",
+        "AdInterestGroupAPI",
+        "InterestGroupsInSharedStorageWorklet",
+        "AttributionReporting",
+        "ConversionMeasurement",
+        "SharedStorageAPI",
+        "FencedFrames",
         // resources
         "SpareRendererForSitePerProcess", // no idle spare renderer (~30-50 MB)
         "BackForwardCache",

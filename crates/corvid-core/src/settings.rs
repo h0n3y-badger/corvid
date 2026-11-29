@@ -12,6 +12,9 @@ use crate::util::{to_json_4, write_atomic};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HostOptions {
+    /// Answer Discord's ad endpoints (Quests, Orbs, promotions, Nitro offers,
+    /// surveys) locally with empty answers; see privacy::promo_reply.
+    pub block_promotions: bool,
     /// Answer Discord analytics/metrics/Sentry requests locally (204).
     pub block_telemetry: bool,
     /// WebRTC only offers the default public interface (no LAN/VPN IPs).
@@ -40,6 +43,7 @@ pub struct HostOptions {
 impl Default for HostOptions {
     fn default() -> Self {
         Self {
+            block_promotions: true,
             block_telemetry: true,
             hide_local_ips: true,
             spellcheck: false,

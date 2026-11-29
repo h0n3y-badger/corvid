@@ -736,6 +736,9 @@ impl MsgLog {
         let detect = args.get("detect").and_then(Value::as_bool).unwrap_or(false);
         let open_before = args.get("openBefore").and_then(Value::as_bool).unwrap_or(false);
         let open_after = args.get("openAfter").and_then(Value::as_bool).unwrap_or(false);
+        // `record: false`: the plugin sends messages to `seen` itself once they
+        // render, so a page by itself does not count as seen.
+        let record = args.get("record").and_then(Value::as_bool).unwrap_or(true);
         let page: Vec<Value> = msgs.iter().filter_map(slim).filter(|m| sf_val(&m["channel_id"]) == Some(ch)).collect();
         let ids: HashSet<Sf> = page.iter().filter_map(msg_id).collect();
         let (lo, hi) = (ids.iter().min().copied(), ids.iter().max().copied());
@@ -776,7 +779,9 @@ impl MsgLog {
             }
         }
         drop(st);
-        self.record_seen(&page);
+        if record {
+            self.record_seen(&page);
+        }
         Ok(json!({"deleted": deleted, "edits": edits, "offline": offline, "changed": changed}))
     }
 
@@ -1006,6 +1011,20 @@ mod tests {
         // ephemeral one in channel 3 isn't flagged
         let p = l.invoke("page", &json!({"channelId": "3", "messages": [msg(14, 3, "c"), msg(16, 3, "c")], "detect": true})).unwrap();
         assert_eq!(p["offline"], json!([]));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn page_without_record_is_not_seen() {
+        let d = tmp("norec");
+        let l = log_at(&d, TEXT_CAP);
+        l.invoke("page", &json!({"channelId": "2", "messages": [msg(10, 2, "a"), msg(11, 2, "b")], "record": false})).unwrap();
+        let found = l.invoke("lookup", &json!({"channelId": "2", "ids": ["10", "11"]})).unwrap();
+        assert_eq!(found, json!([]));
+        // the default still records
+        l.invoke("page", &json!({"channelId": "2", "messages": [msg(10, 2, "a")]})).unwrap();
+        let found = l.invoke("lookup", &json!({"channelId": "2", "ids": ["10", "11"]})).unwrap();
+        assert_eq!(found.as_array().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&d);
     }
 

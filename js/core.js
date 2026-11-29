@@ -439,7 +439,22 @@
         return fn;
     }
 
+    // Persistent listeners: called with every module's exports as it loads.
+    const moduleListeners = new Set();
+    /** cb(exports, id) for every module already loaded and every later one. */
+    function onModule(cb) {
+        for (const r of runtimes) if (r.c) for (const id in r.c) {
+            const e = r.c[id]?.exports;
+            if (e != null) safe(() => cb(e, id), "module listener");
+        }
+        moduleListeners.add(cb);
+        return () => moduleListeners.delete(cb);
+    }
+
     function onModuleLoaded(exports, id) {
+        if (exports != null && moduleListeners.size) for (const l of moduleListeners) {
+            try { l(exports, id); } catch (e) { err("module listener", e); }
+        }
         if (!waiters.length || exports == null) return;
         for (let i = waiters.length - 1; i >= 0; i--) {
             const [filter, cb] = waiters[i];
@@ -704,7 +719,7 @@
         log, warn, err,
         webpack: {
             get wreq() { return wreq; },
-            find, waitFor, lazy, findModuleByCode, mapMangled,
+            find, waitFor, lazy, findModuleByCode, mapMangled, onModule,
             filters: { byProps, byCode, byStoreName },
             findByProps: (...p) => find(byProps(...p)),
             findByCode: (...c) => find(byCode(...c)),
