@@ -367,6 +367,43 @@ fn dm_call_voice_states_keyed_by_channel() {
 }
 
 #[test]
+fn dm_call_lifecycle() {
+    let (mut s, mut d, _) = setup(false);
+    // Alice calls: CALL_CREATE with her voice state, ringing us.
+    let ev = d.apply(&mut s, "CALL_CREATE", &json!({
+        "channel_id": "900", "message_id": "4194304000", "region": "rotterdam", "ringing": ["1"],
+        "voice_states": [{"user_id": "2", "session_id": "x", "self_mute": false}]
+    }));
+    assert!(ev.contains(&Event::CallChanged { channel: DM }));
+    assert!(ev.contains(&Event::VoiceStatesChanged { server: DM }));
+    assert_eq!(s.voice_members(DM).len(), 1, "voice state without channel_id lands in the DM");
+    let c = s.call(DM).expect("call");
+    assert!(c.is_ringing(ME));
+    assert_eq!(c.region.as_deref(), Some("rotterdam"));
+    assert_eq!(c.started_ms(), Some(Id(4194304000).timestamp_ms()));
+    assert_eq!(s.incoming_calls(), vec![DM]);
+    // We join: our voice state, then CALL_UPDATE without us in ringing.
+    d.apply(&mut s, "VOICE_STATE_UPDATE", &json!({"channel_id": "900", "user_id": "1", "session_id": "me"}));
+    assert!(s.incoming_calls().is_empty(), "not incoming once we're in it");
+    d.apply(&mut s, "CALL_UPDATE", &json!({"channel_id": "900", "message_id": "4194304000", "region": "rotterdam", "ringing": []}));
+    assert!(s.calls[&DM].ringing.is_empty());
+    assert_eq!(s.voice_members(DM).len(), 2);
+    // CALL_DELETE unavailable keeps the call; a real delete drops it and
+    // everyone but us (our own VOICE_STATE_UPDATE follows separately).
+    d.apply(&mut s, "CALL_DELETE", &json!({"channel_id": "900", "unavailable": true}));
+    assert!(s.calls[&DM].unavailable);
+    let ev = d.apply(&mut s, "CALL_DELETE", &json!({"channel_id": "900"}));
+    assert!(ev.contains(&Event::CallChanged { channel: DM }));
+    assert!(!s.calls.contains_key(&DM));
+    assert_eq!(s.voice_members(DM).iter().map(|v| v.user_id).collect::<Vec<_>>(), vec![ME]);
+    // A CALL_UPDATE without `ringing` keeps the list.
+    d.apply(&mut s, "CALL_CREATE", &json!({"channel_id": "900", "ringing": ["2"], "voice_states": []}));
+    d.apply(&mut s, "CALL_UPDATE", &json!({"channel_id": "900", "region": "us-east"}));
+    assert_eq!(s.calls[&DM].ringing, vec![ALICE]);
+    assert!(s.incoming_calls().is_empty(), "ringing someone else is not incoming");
+}
+
+#[test]
 fn guild_lifecycle_and_threads() {
     let (mut s, mut d, _) = setup(false);
     let ev = d.apply(&mut s, "GUILD_CREATE", &json!({"id": "200", "properties": {"name": "Late", "owner_id": "1"}, "roles": [], "channels": [{"id": "210", "type": 0, "name": "x"}]}));

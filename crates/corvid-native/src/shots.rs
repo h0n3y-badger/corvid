@@ -133,7 +133,7 @@ impl Demo {
     }
 
     /// Press + release at `p` (`count`: click count of this press).
-    fn click(&mut self, p: gpui::Point<gpui::Pixels>, count: usize) {
+    pub(crate) fn click(&mut self, p: gpui::Point<gpui::Pixels>, count: usize) {
         self.mouse(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position: p, modifiers: Default::default(), click_count: count, first_mouse: false }));
         self.mouse(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position: p, modifiers: Default::default(), click_count: count }));
         self.settle();
@@ -340,6 +340,38 @@ fn shots() {
     d.select(crate::demo::CH_LOUNGE);
     d.cx.advance_clock(Duration::from_millis(1500));
     out.push(d.shot("06-voice"));
+    {
+        // DM calls: Alice rings us (popup over the DM list), we answer (the
+        // DM call view), our own group call with one person still ringing,
+        // then a call we declined that goes on ("Join Call").
+        use crate::demo::{DM_ALICE, DM_BRAM, DM_GROUP};
+        let s = d.session.clone();
+        let exec = |d: &mut Demo, line: &str| {
+            let s = d.session.clone();
+            d.cx.update(|cx| crate::sandbox::script::exec(&s, line, cx)).unwrap();
+        };
+        d.select(DM_BRAM);
+        exec(&mut d, "call alice");
+        out.push(d.shot("06b-incoming-call"));
+        d.cx.update(|cx| s.update(cx, |s, cx| s.accept_call(DM_ALICE, cx)));
+        d.cx.advance_clock(Duration::from_millis(1500));
+        out.push(d.shot("06c-dm-call"));
+        d.cx.update(|cx| s.update(cx, |s, cx| s.start_call(DM_GROUP, cx)));
+        d.settle();
+        d.cx.advance_clock(Duration::from_millis(3200));
+        out.push(d.shot("06d-group-call-ringing"));
+        d.cx.update(|cx| s.update(cx, |s, cx| s.leave_voice(cx)));
+        exec(&mut d, "call bram");
+        d.settle();
+        d.cx.update(|cx| s.update(cx, |s, cx| s.decline_call(DM_BRAM, cx)));
+        d.select(DM_BRAM);
+        d.cx.advance_clock(Duration::from_millis(1000));
+        out.push(d.shot("06e-join-call"));
+        exec(&mut d, "hangup");
+        exec(&mut d, &format!("hangup {DM_GROUP}"));
+        d.select(crate::demo::CH_LOUNGE);
+        d.cx.advance_clock(Duration::from_millis(1500));
+    }
     d.select(crate::demo::CH_OFFTOPIC);
     d.type_text("@al");
     out.push(d.shot("07-autocomplete"));

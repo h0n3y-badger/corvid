@@ -29,6 +29,8 @@ pub struct Changes {
     pub member_list: bool,
     pub presence: bool,
     pub voice: bool,
+    /// DM calls (ringing, start, end).
+    pub calls: bool,
     pub read_state: bool,
     pub relationships: bool,
     pub nav: bool,
@@ -65,6 +67,8 @@ pub struct VoiceUi {
     pub video: HashSet<Id>,
     /// Our camera is on.
     pub camera: bool,
+    /// When we joined (Unix ms), for the call timer.
+    pub joined_ms: Option<u64>,
     handle: Option<corvid_voice::VoiceHandle>,
     _task: Option<Task<()>>,
 }
@@ -83,6 +87,7 @@ impl Default for VoiceUi {
             deaf: false,
             video: HashSet::new(),
             camera: false,
+            joined_ms: None,
             handle: None,
             _task: None,
         }
@@ -117,6 +122,7 @@ pub struct Session {
     pub nav: Nav,
     pub voice: VoiceUi,
     pub call: CallUi,
+    pub ring: RingUi,
     pub connection: ConnectionState,
     pub window_active: bool,
     pub ready: bool,
@@ -174,6 +180,7 @@ impl Session {
             nav: Nav::default(),
             voice: VoiceUi::default(),
             call: CallUi::new(),
+            ring: RingUi::default(),
             connection: if ready { ConnectionState::Connected } else { ConnectionState::Connecting },
             window_active: true,
             ready,
@@ -253,6 +260,10 @@ impl Session {
                 Event::MemberListChanged { .. } => ch.member_list = true,
                 Event::RelationshipsChanged => ch.relationships = true,
                 Event::VoiceStatesChanged { .. } => ch.voice = true,
+                Event::CallChanged { .. } => {
+                    ch.calls = true;
+                    ch.voice = true;
+                }
                 Event::VoiceServer(info) => {
                     self.connect_voice(info, cx);
                     ch.voice = true;
@@ -264,6 +275,9 @@ impl Session {
                 Event::SettingsChanged => ch.settings = true,
                 Event::Error(e) => ch.errors.push(e),
             }
+        }
+        if ch.calls || ch.voice || ch.all {
+            self.update_calls(cx);
         }
         cx.emit(ch);
         cx.notify();
@@ -438,9 +452,15 @@ impl Session {
         self.voice.guild = guild;
         self.voice.channel = Some(channel);
         self.voice.status = VoiceStatus::Connecting;
+        self.voice.joined_ms = Some(crate::fmt::now_ms() as u64);
         self.backend.set_voice_state(guild, Some(channel), self.voice.mute, self.voice.deaf);
         if self.backend.is_demo() {
-            self.voice._task = Some(Self::demo_voice(cx));
+            // Someone talks: Bram in voice channels, the other side in a DM.
+            let speaker = match self.store().channels.get(&channel) {
+                Some(c) if c.kind.is_private() => c.recipient_ids.first().copied().unwrap_or(Id(102)),
+                _ => Id(102),
+            };
+            self.voice._task = Some(Self::demo_voice(speaker, cx));
             self.demo_remote_video(cx);
         }
         cx.emit(Changes { voice: true, ..Default::default() });
@@ -515,7 +535,7 @@ impl Session {
     }
 
     /// Demo voice: connect, report ping/E2EE, make people talk.
-    fn demo_voice(cx: &mut Context<Self>) -> Task<()> {
+    fn demo_voice(speaker: Id, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             use corvid_voice::VoiceEvent::*;
             let step = |ev| {
@@ -526,7 +546,7 @@ impl Session {
             if !step(Connected)(cx) || !step(Ping(31))(cx) || !step(E2ee(Some(1)))(cx) {
                 return;
             }
-            let bram = Id(102);
+            let bram = speaker;
             for i in 0u32..240 {
                 cx.background_executor().timer(Duration::from_millis(900)).await;
                 let speaking = i % 3 != 2;
@@ -550,7 +570,13 @@ impl Session {
             h.disconnect();
         }
         self.voice._task = None;
+        let left = self.voice.channel;
         self.backend.set_voice_state(None, None, self.voice.mute, self.voice.deaf);
+        if let Some(c) = left {
+            self.backend.left_voice(cx, c);
+        }
+        self.ring.pending = None;
+        self.ring._pending_task = None;
         let (mute, deaf) = (self.voice.mute, self.voice.deaf);
         self.voice = VoiceUi { mute, deaf, ..Default::default() };
         cx.emit(Changes { voice: true, ..Default::default() });
@@ -690,13 +716,15 @@ pub struct CallUi {
     pub streams: HashMap<StreamKey, StreamConn>,
     /// The portal picker is open.
     pub picking: bool,
+    /// Our Go Live stream withholds other apps' audio.
+    pub stream_audio_off: bool,
     /// Demo mode: synthetic video sources (stop flags).
     demo: HashMap<VideoKey, Arc<AtomicBool>>,
 }
 
 impl CallUi {
     fn new() -> Self {
-        CallUi { open: false, focus: None, board: FrameBoard::new(), streams: HashMap::new(), picking: false, demo: HashMap::new() }
+        CallUi { open: false, focus: None, board: FrameBoard::new(), streams: HashMap::new(), picking: false, stream_audio_off: false, demo: HashMap::new() }
     }
 
     /// Our own stream, if we are live.
@@ -864,6 +892,20 @@ impl Session {
         .detach();
     }
 
+    /// Share or withhold other apps' audio on our Go Live stream.
+    pub fn toggle_stream_audio(&mut self, cx: &mut Context<Self>) {
+        self.call.stream_audio_off = !self.call.stream_audio_off;
+        let on = !self.call.stream_audio_off;
+        for c in self.call.streams.values() {
+            if c.role == StreamRole::Send
+                && let Some(h) = &c.handle
+            {
+                h.set_stream_audio(on);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn stop_share(&mut self, cx: &mut Context<Self>) {
         let me = self.me();
         if let Some(key) = self.call.sharing(me).cloned() {
@@ -992,6 +1034,7 @@ impl Session {
         let cfg = cx.global::<UiSettings>().voice.to_config();
         let opts = cx.global::<UiSettings>().voice.share_options();
         let board = self.call.board.clone();
+        let stream_audio = !self.call.stream_audio_off;
         let Some(c) = self.call.streams.get_mut(key) else { return };
         if c.handle.is_some() {
             return;
@@ -1004,6 +1047,7 @@ impl Session {
         let sci = StreamConnectInfo { endpoint: endpoint.clone(), token: token.clone(), session_id, rtc_server_id, rtc_channel_id: info.rtc_channel_id, user_id, owner: key.owner };
         let (handle, rx) = corvid_voice::VoiceHandle::connect_stream(sci, c.role, cfg, board);
         if c.role == StreamRole::Send {
+            handle.set_stream_audio(stream_audio);
             match c.capture.take() {
                 Some(cap) => {
                     if let Err(e) = handle.start_video(cap, opts) {
@@ -1089,6 +1133,190 @@ impl Session {
             self.voice.video.insert(u);
             let stop = demo_pump(self.call.board.clone(), VideoKey::Camera(u.0), 640, 360);
             self.call.demo.insert(VideoKey::Camera(u.0), stop);
+        }
+    }
+}
+
+// ---- DM calls: ringing, incoming popup, ring sound ---------------------------
+
+/// Ringing state of DM / group DM calls. Who is rung lives in the store
+/// (`Store::calls`); this is what the UI did about it.
+#[derive(Default)]
+pub struct RingUi {
+    /// Incoming calls we declined or accepted (the popup stays hidden while
+    /// Discord still lists us as rung).
+    dismissed: HashSet<Id>,
+    /// Incoming calls already announced (one notification per ring).
+    announced: HashSet<Id>,
+    /// We started a call here: ring the others once Discord has created it.
+    pub(crate) pending: Option<Id>,
+    pub(crate) _pending_task: Option<Task<()>>,
+    /// The ring sound loop's stop flag, while it plays.
+    sound: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for RingUi {
+    fn drop(&mut self) {
+        if let Some(f) = &self.sound {
+            f.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How long to wait for Discord's CALL_CREATE before ringing anyway.
+const RING_FALLBACK: Duration = Duration::from_secs(3);
+
+impl Session {
+    /// The incoming call to show (ringing us, not declined), if any.
+    pub fn incoming_call(&self) -> Option<Id> {
+        self.store().incoming_calls().into_iter().find(|c| !self.ring.dismissed.contains(c))
+    }
+
+    /// Who is calling in `channel`: the first participant who isn't us.
+    pub fn caller(&self, channel: Id) -> Option<Id> {
+        let s = self.store();
+        let me = s.me.id;
+        let mut inside: Vec<Id> = s.voice_members(channel).iter().map(|v| v.user_id).filter(|u| *u != me).collect();
+        inside.sort();
+        inside.first().copied()
+    }
+
+    /// Start the call in a DM / group DM (or join the one going on) and open
+    /// the call view. A new call rings the others once Discord created it.
+    pub fn start_call(&mut self, channel: Id, cx: &mut Context<Self>) {
+        if self.nav.channel != Some(channel) {
+            self.select_channel(channel, cx);
+        }
+        if self.voice.channel != Some(channel) {
+            let existing = self.store().call(channel).is_some();
+            self.join_voice(None, channel, cx);
+            if !existing {
+                self.ring.pending = Some(channel);
+                self.ring._pending_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(RING_FALLBACK).await;
+                    let _ = this.update(cx, |s, cx| {
+                        if s.ring.pending == Some(channel) && s.voice.channel == Some(channel) {
+                            s.ring.pending = None;
+                            let b = s.backend.clone();
+                            b.ring(cx, channel);
+                        }
+                    });
+                }));
+            }
+        }
+        self.show_call(true, cx);
+    }
+
+    /// Answer an incoming call: join it and open the call view.
+    pub fn accept_call(&mut self, channel: Id, cx: &mut Context<Self>) {
+        self.ring.dismissed.insert(channel);
+        self.start_call(channel, cx);
+        self.update_calls(cx);
+        cx.emit(Changes { calls: true, voice: true, ..Default::default() });
+        cx.notify();
+    }
+
+    /// Decline / ignore an incoming call: stop ringing us (Discord's
+    /// stop-ringing with our id) and hide the popup.
+    pub fn decline_call(&mut self, channel: Id, cx: &mut Context<Self>) {
+        self.ring.dismissed.insert(channel);
+        let me = self.me();
+        let b = self.backend.clone();
+        b.stop_ringing(cx, channel, vec![me]);
+        self.update_calls(cx);
+        cx.emit(Changes { calls: true, voice: true, ..Default::default() });
+        cx.notify();
+    }
+
+    /// Ring recipients again (None = everyone not in the call).
+    pub fn ring_again(&mut self, channel: Id, users: Option<Vec<Id>>, cx: &mut Context<Self>) {
+        let b = self.backend.clone();
+        b.ring_users(cx, channel, users);
+    }
+
+    /// After call / voice changes: forget stale dismissals, announce new
+    /// incoming calls, start or stop the ring sound, ring for our new call.
+    fn update_calls(&mut self, cx: &mut Context<Self>) {
+        let incoming = self.store().incoming_calls();
+        self.ring.dismissed.retain(|c| incoming.contains(c));
+        self.ring.announced.retain(|c| incoming.contains(c));
+        let fresh: Vec<Id> = incoming.iter().copied().filter(|c| !self.ring.dismissed.contains(c) && !self.ring.announced.contains(c)).collect();
+        for c in fresh {
+            self.ring.announced.insert(c);
+            self.notify_call(c, cx);
+        }
+        let ringing_us = self.incoming_call().is_some();
+        self.set_ring_sound(ringing_us, cx);
+        if let Some(ch) = self.ring.pending {
+            if self.voice.channel != Some(ch) {
+                self.ring.pending = None;
+                self.ring._pending_task = None;
+            } else if let Some(empty) = { self.store().calls.get(&ch).map(|c| c.ringing.is_empty()) } {
+                // The call exists. Discord may have rung already (ringing
+                // listed); otherwise ring now.
+                self.ring.pending = None;
+                self.ring._pending_task = None;
+                if empty {
+                    let b = self.backend.clone();
+                    b.ring(cx, ch);
+                }
+            }
+        }
+    }
+
+    /// Desktop notification for an incoming call while the window is in the
+    /// background.
+    fn notify_call(&self, channel: Id, cx: &mut Context<Self>) {
+        let st = cx.global::<UiSettings>();
+        if !st.desktop_notifications || self.window_active {
+            return;
+        }
+        let caller = self.caller(channel);
+        let (title, body) = {
+            let s = self.store();
+            let Some(c) = s.channels.get(&channel) else { return };
+            let who = caller.map(|u| s.display_name(None, u)).unwrap_or_else(|| s.channel_name(channel));
+            if c.kind == ChannelKind::GroupDm {
+                (s.channel_name(channel), format!("{who} is calling the group"))
+            } else {
+                (who, "Incoming call".to_owned())
+            }
+        };
+        cx.show_system_notification(gpui::SystemNotification { tag: SharedString::from(format!("corvid-call:{channel}")), title: title.into(), body: body.into(), actions: vec![] });
+    }
+
+    /// The ring sound (the test chime every ~2 s on the output device) while
+    /// a call rings us. Never in tests.
+    fn set_ring_sound(&mut self, on: bool, cx: &App) {
+        if on == self.ring.sound.is_some() {
+            return;
+        }
+        if let Some(f) = self.ring.sound.take() {
+            f.store(true, Ordering::Relaxed);
+        }
+        if !on || cfg!(test) || !cx.global::<UiSettings>().ring_sound {
+            return;
+        }
+        let v = &cx.global::<UiSettings>().voice;
+        let (device, volume) = (v.output_device.clone(), v.output_volume);
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let spawned = std::thread::Builder::new().name("corvid-ring".into()).spawn(move || {
+            while !s2.load(Ordering::Relaxed) {
+                if let Err(e) = corvid_voice::mictest::play_test_tone(device.as_deref(), volume) {
+                    log::info!("ring sound: {e}");
+                    return;
+                }
+                for _ in 0..12 {
+                    if s2.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        if spawned.is_ok() {
+            self.ring.sound = Some(stop);
         }
     }
 }

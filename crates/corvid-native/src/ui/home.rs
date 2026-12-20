@@ -64,12 +64,7 @@ impl HomeView {
                         let w = this.session.downgrade();
                         backend.open_dm(cx, u, move |c, cx| {
                             if let Some(s) = w.upgrade() {
-                                s.update(cx, |s, cx| {
-                                    s.select_channel(c, cx);
-                                    let b = s.backend.clone();
-                                    b.ring(cx, c);
-                                    s.join_voice(None, c, cx);
-                                });
+                                s.update(cx, |s, cx| s.start_call(c, cx));
                             }
                         });
                     })));

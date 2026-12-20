@@ -687,6 +687,31 @@ pub struct VoiceState {
     pub suppress: bool,
 }
 
+/// A DM / group DM call (CALL_CREATE / CALL_UPDATE). Who is in it lives in
+/// `Store::voice_states` under the channel id, like any DM voice state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Call {
+    pub channel_id: Id,
+    /// The call's system message; its snowflake dates the call's start.
+    pub message_id: Option<Id>,
+    pub region: Option<String>,
+    /// Users being rung right now.
+    pub ringing: Vec<Id>,
+    /// The call's voice server is down (Discord is moving it).
+    pub unavailable: bool,
+}
+
+impl Call {
+    /// When the call started (Unix ms), from its system message.
+    pub fn started_ms(&self) -> Option<u64> {
+        self.message_id.map(|m| m.timestamp_ms())
+    }
+
+    pub fn is_ringing(&self, user: Id) -> bool {
+        self.ringing.contains(&user)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RelationshipKind {
     #[default]

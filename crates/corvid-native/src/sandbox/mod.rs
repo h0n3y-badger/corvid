@@ -39,6 +39,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A rung fake user picks up after this long (ms).
+pub const RING_ANSWER_MS: u64 = 1500;
+/// Our unanswered ring stops after this long (ms).
+pub const RING_TIMEOUT_MS: u64 = 15_000;
+/// An incoming call stops ringing us after this long (ms).
+pub const INCOMING_RING_MS: u64 = 30_000;
+
 /// Command-line options of the sandbox.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -313,6 +320,63 @@ impl Sandbox {
                     srv.post(s, m)
                 })
             });
+        });
+    }
+
+
+    // ---- DM calls ---------------------------------------------------------
+
+    /// Our ring (`POST .../call/ring`): rung users pick up when the server's
+    /// `call_answer` is on; whoever still rings at the timeout stops.
+    pub fn ring(self: &Rc<Self>, cx: &mut App, ch: Id, users: Option<Vec<Id>>) {
+        let rung = self.run(|srv, s| srv.call_ring(s, ch, users));
+        if rung.is_empty() {
+            return;
+        }
+        let (epoch, answer) = {
+            let srv = self.srv.borrow();
+            (srv.ring_epoch.get(&ch).copied().unwrap_or(0), srv.call_answer)
+        };
+        let group = self.store.read().channels.get(&ch).is_some_and(|c| c.kind == ChannelKind::GroupDm);
+        for (i, u) in rung.iter().copied().enumerate() {
+            if answer && (i == 0 || i == 1 && group) {
+                self.later(cx, RING_ANSWER_MS + 1000 * i as u64, move |sb, _| {
+                    sb.act(|srv, s| if s.calls.get(&ch).is_some_and(|c| c.is_ringing(u)) { srv.voice(s, u, None, Some(ch), false, false) } else { vec![] })
+                });
+            }
+        }
+        self.later(cx, RING_TIMEOUT_MS, move |sb, _| {
+            sb.act(|srv, s| if srv.ring_epoch.get(&ch).copied().unwrap_or(0) == epoch { srv.call_stop_ringing(s, ch, &rung, false) } else { vec![] })
+        });
+    }
+
+    /// `caller` calls us in `ch`; unanswered, the ringing stops after a while.
+    pub fn incoming_call(self: &Rc<Self>, cx: &mut App, ch: Id, caller: Id) {
+        self.act(|srv, s| srv.call_incoming(s, ch, caller));
+        let epoch = self.srv.borrow().ring_epoch.get(&ch).copied().unwrap_or(0);
+        self.later(cx, INCOMING_RING_MS, move |sb, _| {
+            sb.act(|srv, s| {
+                if srv.ring_epoch.get(&ch).copied().unwrap_or(0) != epoch {
+                    return vec![];
+                }
+                let ringing = s.calls.get(&ch).map(|c| c.ringing.clone()).unwrap_or_default();
+                srv.call_stop_ringing(s, ch, &ringing, false)
+            })
+        });
+    }
+
+    /// We left a 1:1 DM call: the other side hangs up a moment later
+    /// (unless we came back).
+    pub fn left_call(self: &Rc<Self>, cx: &mut App, ch: Id) {
+        let one_to_one = self.store.read().channels.get(&ch).is_some_and(|c| c.kind == ChannelKind::Dm);
+        if !one_to_one {
+            return;
+        }
+        self.later(cx, 800, move |sb, _| {
+            sb.act(|srv, s| {
+                let me = s.me.id;
+                if s.voice_members(ch).iter().any(|v| v.user_id == me) { vec![] } else { srv.call_hangup(s, ch) }
+            })
         });
     }
 

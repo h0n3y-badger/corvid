@@ -50,6 +50,9 @@ pub struct Dave {
     consecutive_failures: u32,
     /// Bumped whenever the E2EE state may have changed.
     state_dirty: bool,
+    /// Set when the key we encrypt with changed (a transition executed):
+    /// receivers can only decode from a keyframe sealed with the new key.
+    key_changed: bool,
 }
 
 impl Dave {
@@ -68,6 +71,7 @@ impl Dave {
             last_transition_id: None,
             consecutive_failures: 0,
             state_dirty: false,
+            key_changed: false,
         }
     }
 
@@ -84,6 +88,11 @@ impl Dave {
     /// True once since the last call if the E2EE state may have changed.
     pub fn take_state_changed(&mut self) -> bool {
         std::mem::take(&mut self.state_dirty)
+    }
+
+    /// True once after the encryption key changed.
+    pub fn take_key_changed(&mut self) -> bool {
+        std::mem::take(&mut self.key_changed)
     }
 
     /// The voice privacy code for the current epoch, if any.
@@ -160,6 +169,7 @@ impl Dave {
 
     /// op 25.
     pub fn on_external_sender(&mut self, data: &[u8]) {
+        log::info!("DAVE: external sender ({} bytes)", data.len());
         if let Some(s) = self.session.as_mut()
             && let Err(e) = s.set_external_sender(data)
         {
@@ -169,6 +179,7 @@ impl Dave {
 
     /// op 24.
     pub fn on_prepare_epoch(&mut self, epoch: u64, version: u16) -> Vec<Outgoing> {
+        log::info!("DAVE: prepare epoch {epoch} (protocol v{version})");
         // Epoch 1 = a new MLS group is expected (call start or upgrade).
         if epoch == 1 {
             self.init(version)
@@ -193,13 +204,17 @@ impl Dave {
         };
         match s.process_proposals(optype, proposals, Some(&recognized)) {
             Ok(Some(cw)) => {
+                log::info!("DAVE: proposals ({optype:?}), sending commit{}", if cw.welcome.is_some() { " + welcome" } else { "" });
                 let mut out = cw.commit;
                 if let Some(w) = cw.welcome {
                     out.extend_from_slice(&w);
                 }
                 vec![Outgoing::Binary(op::DAVE_MLS_COMMIT_WELCOME, out)]
             }
-            Ok(None) => vec![],
+            Ok(None) => {
+                log::info!("DAVE: proposals ({optype:?}), nothing to commit");
+                vec![]
+            }
             Err(e) => {
                 log::warn!("DAVE proposals rejected: {e}");
                 vec![]
@@ -213,8 +228,14 @@ impl Dave {
             return vec![];
         };
         match s.process_commit(commit) {
-            Ok(true) => self.prepare_after_group_change(transition_id),
-            Ok(false) => vec![],
+            Ok(true) => {
+                log::info!("DAVE: commit for transition {transition_id} applied, epoch {:?}", s.epoch().map(|e| e.as_u64()));
+                self.prepare_after_group_change(transition_id)
+            }
+            Ok(false) => {
+                log::warn!("DAVE: commit for transition {transition_id} ignored ({})", self.describe());
+                vec![]
+            }
             Err(e) => {
                 log::warn!("DAVE commit rejected: {e}");
                 self.recover(transition_id)
@@ -229,7 +250,10 @@ impl Dave {
             return vec![];
         };
         match s.process_welcome(welcome, Some(&recognized)) {
-            Ok(()) => self.prepare_after_group_change(transition_id),
+            Ok(()) => {
+                log::info!("DAVE: welcome for transition {transition_id} applied, epoch {:?}", s.epoch().map(|e| e.as_u64()));
+                self.prepare_after_group_change(transition_id)
+            }
             Err(e) => {
                 log::warn!("DAVE welcome rejected: {e}");
                 self.recover(transition_id)
@@ -276,19 +300,24 @@ impl Dave {
 
     /// op 22.
     pub fn on_execute_transition(&mut self, transition_id: u16) {
+        log::info!("DAVE: execute transition {transition_id}");
         self.execute(transition_id);
     }
 
     fn execute(&mut self, transition_id: u16) {
         let Some(new_version) = self.pending.remove(&transition_id) else {
-            log::debug!("DAVE execute for unknown transition {transition_id}");
+            log::warn!("DAVE execute for unknown transition {transition_id}");
             return;
         };
         let old_version = self.protocol_version;
-        if let Some(s) = self.session.as_mut()
-            && let Err(e) = s.execute_transition(transition_id)
-        {
-            log::warn!("DAVE execute transition {transition_id} failed: {e}");
+        if let Some(s) = self.session.as_mut() {
+            match s.execute_transition(transition_id) {
+                Ok(true) => self.key_changed = true,
+                // Transition 0 was applied by prepare_transition itself.
+                Ok(false) if transition_id == 0 => self.key_changed = true,
+                Ok(false) => log::warn!("DAVE: transition {transition_id} was never prepared by the session"),
+                Err(e) => log::warn!("DAVE execute transition {transition_id} failed: {e}"),
+            }
         }
         self.protocol_version = new_version;
         if old_version == 0 && new_version != 0 {
@@ -310,6 +339,7 @@ impl Dave {
         if self.reinitializing {
             return vec![];
         }
+        log::warn!("DAVE: recovering (transition {transition_id}): {}", self.describe());
         self.reinitializing = true;
         self.consecutive_failures = 0;
         let mut out = vec![proto::dave_invalid_commit_welcome(transition_id)];
@@ -340,6 +370,23 @@ impl Dave {
                 log::debug!("DAVE encrypt failed: {e}");
                 None
             }
+        }
+    }
+
+    /// One-line E2EE state for diagnostics (no key material).
+    pub fn describe(&self) -> String {
+        match &self.session {
+            None => format!("protocol v{}, no MLS session (session v{}, reinitializing {})", self.protocol_version, self.session_version, self.reinitializing),
+            Some(s) => format!(
+                "protocol v{}, session v{} status {:?} epoch {:?} can_encrypt {}, pending transitions {:?}, reinitializing {}",
+                self.protocol_version,
+                self.session_version,
+                s.status(),
+                s.epoch(),
+                s.can_encrypt(),
+                self.pending,
+                self.reinitializing
+            ),
         }
     }
 
@@ -411,7 +458,9 @@ impl Dave {
             Err(e) => {
                 log::trace!("DAVE decrypt failed for {user}: {e}");
                 let mut out = vec![];
-                if !self.reinitializing && self.pending.is_empty() {
+                // Only real ciphertext that fails counts: a malformed or
+                // tiny frame (keepalive, padding) says nothing about our keys.
+                if looks_encrypted && !self.reinitializing && self.pending.is_empty() {
                     self.consecutive_failures += 1;
                     if self.consecutive_failures > FAILURE_TOLERANCE
                         && let Some(tid) = self.last_transition_id
@@ -557,6 +606,30 @@ pub(crate) mod tests {
         assert_eq!(b.state(), E2eeState::Active(1));
         assert_eq!(a.privacy_code(), b.privacy_code());
         (a, b, es)
+    }
+
+    #[test]
+    fn key_change_flag_and_junk_frames_never_trigger_recovery() {
+        let (mut a, mut b, _es) = establish();
+        // Executing the transition that gave us the key is a key change.
+        assert!(a.take_key_changed());
+        assert!(!a.take_key_changed());
+        assert!(b.take_key_changed());
+        // Tiny or unsealed frames from a peer (keepalives, padding) are
+        // dropped but are no evidence of a broken group: no op 31.
+        for i in 0..200u32 {
+            let junk = [0xF8u8, (i % 7) as u8];
+            let (f, out) = a.decrypt(Some(USER_B), &junk);
+            assert!(f.is_none());
+            assert!(out.is_empty(), "junk frame {i} triggered recovery");
+        }
+        assert_eq!(a.state(), E2eeState::Active(1));
+        // Real ciphertext that keeps failing still recovers.
+        let frame = b"\x78\x01\x02\x03 pretend opus frame".to_vec();
+        let mut enc = b.encrypt(&frame).unwrap().into_owned();
+        enc[2] ^= 0xFF;
+        let recovered = (0..=FAILURE_TOLERANCE + 1).any(|_| !a.decrypt(Some(USER_B), &enc).1.is_empty());
+        assert!(recovered, "corrupt ciphertext should eventually recover");
     }
 
     #[test]

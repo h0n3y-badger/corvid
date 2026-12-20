@@ -98,6 +98,7 @@ pub fn spawn_encoder(
         let preview = board.and_then(|(b, k)| spawn_preview(slot.clone(), b, k, stop.clone()).ok());
         // What actually went out, every 10 s (the log is the only place to see it).
         let mut report_at = Instant::now();
+        let mut encoded_since_report = 0u64;
         let mut report_base = link.stats.lock().map(|s| (s.frames, s.bytes, s.encode_time_sum)).unwrap_or_default();
         while !stop.load(Ordering::Relaxed) {
             // Pace: wait for the next slot time.
@@ -166,6 +167,7 @@ pub fn spawn_encoder(
                     if let Ok(mut st) = link.stats.lock() {
                         st.encode_time_sum += t.elapsed();
                     }
+                    encoded_since_report += 1;
                     for p in pkts {
                         let ef = EncodedFrame { codec, data: p.data, keyframe: p.keyframe, rtp_ts: pts as u32, captured: if fresh { frame.captured } else { t } };
                         if link.tx.try_send(ef).is_err() {
@@ -185,17 +187,23 @@ pub fn spawn_encoder(
                 let secs = report_at.elapsed().as_secs_f64();
                 let (f0, b0, e0) = report_base;
                 let frames = st.frames - f0;
+                let encoded = encoded_since_report;
+                encoded_since_report = 0;
                 log::info!(
-                    "video send: {} {}x{} {:.1} fps, {:.0} kbit/s, encode avg {:.1} ms, capture->wire last {:?}, {} retransmits, {} keyframe requests",
+                    "video send: {} {}x{} {:.1} fps, {:.0} kbit/s, encode avg {:.1} ms, capture->wire last {:?}, {} retransmits, {} keyframe requests; dropped (total): codec {}, transport {}, no E2EE key {}, no stream slot {}",
                     st.encoder,
                     st.width,
                     st.height,
                     frames as f64 / secs,
                     (st.bytes - b0) as f64 * 8.0 / secs / 1000.0,
-                    st.encode_time_sum.saturating_sub(e0).as_secs_f64() * 1000.0 / frames.max(1) as f64,
+                    st.encode_time_sum.saturating_sub(e0).as_secs_f64() * 1000.0 / encoded.max(1) as f64,
                     st.latency_last,
                     st.retransmits,
                     st.keyframe_requests,
+                    st.drop_codec,
+                    st.drop_transport,
+                    st.drop_e2ee,
+                    st.drop_no_slot,
                 );
                 report_base = (st.frames, st.bytes, st.encode_time_sum);
                 report_at = Instant::now();

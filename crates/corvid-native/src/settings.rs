@@ -18,6 +18,8 @@ pub struct UiSettings {
     pub desktop_notifications: bool,
     pub notify_dms: bool,
     pub notify_mentions: bool,
+    /// Play a ring sound while a DM call rings us.
+    pub ring_sound: bool,
     /// SilentTyping: never send typing indicators.
     pub silent_typing: bool,
     /// MessageLogger: keep deleted messages and edits.
@@ -119,6 +121,7 @@ impl Default for UiSettings {
             clock_24h: false,
             show_member_list: true,
             desktop_notifications: true,
+            ring_sound: true,
             notify_dms: true,
             notify_mentions: true,
             silent_typing: false,

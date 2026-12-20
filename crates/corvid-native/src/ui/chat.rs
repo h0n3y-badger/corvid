@@ -785,6 +785,8 @@ impl ChatView {
             k => icons::icon(channel_icon(k), 22., p.text_faint),
         };
         let parent = c.kind.is_thread().then(|| c.parent_id.map(|x| s.channel_name(x))).flatten();
+        // A DM call going on here (someone in it).
+        let ongoing = c.kind.is_private() && !s.voice_members(c.id).is_empty();
         drop(s);
         let show_members = cx.global::<UiSettings>().show_member_list && self.right == RightPanel::Members;
         let private = c.kind.is_private();
@@ -810,16 +812,45 @@ impl ChatView {
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(14.)).text_color(p.text_muted).child(t))
             })
             .child(div().flex_1())
-            .when(private && !in_call, |d| {
-                d.child(icon_button("call", icons::PHONE, 20., p.text_muted, p.hover, "Start Voice Call", move |_, _, cx| {
-                    if let Some(s) = w_call.upgrade() {
-                        s.update(cx, |s, cx| {
-                            let b = s.backend.clone();
-                            b.ring(cx, cid);
-                            s.join_voice(None, cid, cx);
-                        });
-                    }
-                }))
+            .when(private, |d| {
+                if in_call {
+                    d.child(icon_button("call", icons::PHONE, 20., p.success, p.hover, "Show Call", move |_, _, cx| {
+                        if let Some(s) = w_call.upgrade() {
+                            s.update(cx, |s, cx| s.show_call(true, cx));
+                        }
+                    }))
+                } else if ongoing {
+                    d.child(
+                        div()
+                            .id("join-call")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .bg(p.success)
+                            .text_color(p.badge_fg)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .child(icons::icon(icons::PHONE, 16., p.badge_fg))
+                            .child("Join Call")
+                            .on_click(move |_, _, cx| {
+                                if let Some(s) = w_call.upgrade() {
+                                    s.update(cx, |s, cx| s.start_call(cid, cx));
+                                }
+                            }),
+                    )
+                } else {
+                    d.child(icon_button("call", icons::PHONE, 20., p.text_muted, p.hover, "Start Voice Call", move |_, _, cx| {
+                        if let Some(s) = w_call.upgrade() {
+                            s.update(cx, |s, cx| s.start_call(cid, cx));
+                        }
+                    }))
+                }
             })
             .child(icon_button("pins", icons::PIN, 20., if self.right == RightPanel::Pins { p.text } else { p.text_muted }, p.hover, "Pinned Messages", cx.listener(|this, _, _, cx| this.toggle_pins(cx))))
             .when(guild.is_some() || c.kind == ChannelKind::GroupDm, |d| {

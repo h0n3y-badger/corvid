@@ -1244,4 +1244,5 @@ async fn share_1080p60_pipeline() {
         s1.encoder, s1.width, s1.height, frames as f64 / 5.0, (s1.bytes - s0.bytes) as f64 * 8.0 / 5.0 / 1e6, s1.latency_max, (c1 - c0).as_secs_f64() / 5.0 * 100.0, wire / 1024
     );
     assert!(frames > 250, "expected ~300 frames, got {frames}");
+    assert_eq!((s1.drop_codec, s1.drop_transport, s1.drop_e2ee, s1.drop_no_slot), (0, 0, 0, 0), "frames dropped before the wire");
 }

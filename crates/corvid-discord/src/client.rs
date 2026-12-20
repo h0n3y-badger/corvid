@@ -863,8 +863,26 @@ impl Client {
 
     /// Ring the recipients of a DM / group DM call.
     pub async fn ring(&self, channel: Id) -> Result<()> {
+        self.ring_users(channel, None).await
+    }
+
+    /// Ring some recipients of a DM / group DM call (None = everyone).
+    pub async fn ring_users(&self, channel: Id, users: Option<Vec<Id>>) -> Result<()> {
+        let recipients = users.map(|u| u.iter().map(|x| x.to_string()).collect::<Vec<_>>());
         self.rest(move |http, _| async move {
-            http.request(Method::POST, &format!("/channels/{channel}/call/ring"), Body::Json(json!({ "recipients": null })))
+            http.request(Method::POST, &format!("/channels/{channel}/call/ring"), Body::Json(json!({ "recipients": recipients })))
+                .await
+                .map(|_| ())
+        })
+        .await
+    }
+
+    /// Stop ringing `users` for a DM / group DM call: with our own id this
+    /// declines an incoming call (what Discord's client sends on Decline).
+    pub async fn stop_ringing(&self, channel: Id, users: Vec<Id>) -> Result<()> {
+        let recipients: Vec<String> = users.iter().map(|x| x.to_string()).collect();
+        self.rest(move |http, _| async move {
+            http.request(Method::POST, &format!("/channels/{channel}/call/stop-ringing"), Body::Json(json!({ "recipients": recipients })))
                 .await
                 .map(|_| ())
         })

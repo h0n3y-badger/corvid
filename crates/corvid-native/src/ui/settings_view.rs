@@ -263,6 +263,7 @@ impl SettingsView {
             .child(self.switch("desk", "Desktop notifications", Some("Only while corvid isn't focused. Muted servers and channels stay quiet."), st.desktop_notifications, |s, v| s.desktop_notifications = v, cx))
             .child(self.switch("dms", "Direct messages", None, st.notify_dms, |s, v| s.notify_dms = v, cx))
             .child(self.switch("mentions", "Mentions and replies", None, st.notify_mentions, |s, v| s.notify_mentions = v, cx))
+            .child(self.switch("ring", "Ring sound for incoming calls", Some("A chime on your output device while a DM call rings you."), st.ring_sound, |s, v| s.ring_sound = v, cx))
             .into_any_element()
     }
 

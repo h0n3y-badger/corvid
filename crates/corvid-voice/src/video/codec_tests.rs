@@ -112,3 +112,79 @@ fn nvenc_1080p60_cost() {
     let el = t.elapsed();
     eprintln!("{}: 120 frames 1080p in {el:?} ({:?}/frame, worst {lat_max:?}); {} kbit/s", enc.name(), el / 120, bytes * 8 / 2 / 1000);
 }
+
+/// A viewer that joins mid-stream (or after the frames sent before the
+/// E2EE key existed were dropped) starts decoding at a requested keyframe:
+/// that keyframe alone must be enough for a fresh decoder. Encode, drop the
+/// first frames, force a keyframe, and decode only from there.
+fn late_joiner(name: &str, codec: VideoCodec, hardware: bool) {
+    let (w, h) = (1280, 720);
+    let s = EncoderSettings { codec, width: w, height: h, fps: 30, bitrate: 4_000_000, hardware };
+    let mut enc = match Encoder::new(&s) {
+        Ok(e) if hardware == e.name().contains("nvenc") => e,
+        Ok(e) => {
+            eprintln!("{name}: got {} instead, skipped", e.name());
+            return;
+        }
+        Err(e) => {
+            eprintln!("{name}: skipped ({e})");
+            return;
+        }
+    };
+    // Frames 0..20 never reach the viewer.
+    for i in 0..20 {
+        enc.encode(&test_pattern(w, h, i), false, i as i64 * 3000).unwrap();
+    }
+    let mut dec = Decoder::new(codec, false, 4096).expect("decoder");
+    let mut decoded = 0;
+    let mut worst = 0f64;
+    for i in 20..30 {
+        for p in enc.encode(&test_pattern(w, h, i), i == 20, i as i64 * 3000).unwrap() {
+            if i == 20 {
+                assert!(p.keyframe && codec.is_keyframe(&p.data), "{name}: forced keyframe");
+                if codec == VideoCodec::H264 {
+                    let types = nal_types(&p.data);
+                    assert!(types.contains(&7) && types.contains(&8) && types.contains(&5), "{name}: forced keyframe NAL types {types:?} (need SPS 7, PPS 8, IDR 5)");
+                }
+            }
+            let back = codec.depacketize(&codec.packetize(&p.data, MAX_PAYLOAD)).expect("depacketize");
+            for pic in dec.decode(&back).unwrap_or_else(|e| panic!("{name}: late joiner decode {e}")) {
+                decoded += 1;
+                worst = worst.max(mad(&test_pattern(w, h, i), &pic));
+            }
+        }
+    }
+    eprintln!("{name}: {}, late joiner decoded {decoded}/10, worst MAD {worst:.2}", enc.name());
+    assert!(decoded >= 9, "{name}: a decoder starting at the forced keyframe decodes ({decoded}/10)");
+    assert!(worst < 12.0, "{name}: picture correct (MAD {worst})");
+}
+
+/// H.264 Annex B NAL unit types in one access unit.
+fn nal_types(au: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i + 3 < au.len() {
+        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            out.push(au[i + 3] & 0x1f);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn h264_nvenc_late_joiner() {
+    late_joiner("h264/nvenc", VideoCodec::H264, true);
+}
+
+#[test]
+fn h264_software_late_joiner() {
+    late_joiner("h264/x264", VideoCodec::H264, false);
+}
+
+#[test]
+fn av1_nvenc_late_joiner() {
+    late_joiner("av1/nvenc", VideoCodec::Av1, true);
+}

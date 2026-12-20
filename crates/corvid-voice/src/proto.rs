@@ -38,6 +38,8 @@ pub mod op {
 
 /// Speaking flags (op 5).
 pub const SPEAKING_MICROPHONE: u32 = 1;
+/// Go Live stream audio (what the official clients flag stream connections with).
+pub const SPEAKING_SOUNDSHARE: u32 = 2;
 
 pub const MODE_AES256_GCM: &str = "aead_aes256_gcm_rtpsize";
 pub const MODE_XCHACHA20: &str = "aead_xchacha20_poly1305_rtpsize";

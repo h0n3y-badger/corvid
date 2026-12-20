@@ -467,20 +467,29 @@ impl Backend {
 
     /// Ring the other side of a DM / group DM call.
     pub fn ring(&self, cx: &mut App, channel: Id) {
+        self.ring_users(cx, channel, None);
+    }
+
+    /// Ring some recipients of a DM / group DM call (None = everyone not in
+    /// it). The call must exist (we joined it first).
+    pub fn ring_users(&self, cx: &mut App, channel: Id, users: Option<Vec<Id>>) {
         match &self.kind {
-            Kind::Live(_) => self.call(cx, "Calling", move |c| async move { c.ring(channel).await }),
+            Kind::Live(_) => self.call(cx, "Calling", move |c| async move { c.ring_users(channel, users).await }),
             Kind::Demo(_) => {
-                // The other side picks up after a moment.
+                if let Some(sb) = self.sb(cx).cloned() {
+                    sb.later(cx, sb.latency(), move |sb, cx| sb.ring(cx, channel, users));
+                }
+            }
+        }
+    }
+
+    /// Stop ringing `users` (our own id: decline an incoming call).
+    pub fn stop_ringing(&self, cx: &mut App, channel: Id, users: Vec<Id>) {
+        match &self.kind {
+            Kind::Live(_) => self.call(cx, "Declining call", move |c| async move { c.stop_ringing(channel, users).await }),
+            Kind::Demo(_) => {
                 if let Some(sb) = self.sb(cx) {
-                    sb.later(cx, 1500, move |sb, _| {
-                        sb.act(|srv, s| {
-                            let who = s.channels.get(&channel).and_then(|c| c.recipient_ids.first().copied());
-                            match who {
-                                Some(u) => srv.voice(s, u, None, Some(channel), false, false),
-                                None => vec![],
-                            }
-                        })
-                    });
+                    sb.later(cx, sb.latency(), move |sb, _| sb.act(|srv, s| srv.call_stop_ringing(s, channel, &users, true)));
                 }
             }
         }
@@ -690,6 +699,14 @@ impl Backend {
                 let me = s.me.id;
                 srv.voice(s, me, guild, channel, mute, deaf)
             }),
+        }
+    }
+
+    /// Sandbox: we left the voice channel / call `channel` (the fake other
+    /// side of a 1:1 DM call hangs up too). Nothing in Live.
+    pub fn left_voice(&self, cx: &mut App, channel: Id) {
+        if let Kind::Demo(sb) = &self.kind {
+            sb.left_call(cx, channel);
         }
     }
 

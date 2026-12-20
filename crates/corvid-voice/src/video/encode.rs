@@ -4,7 +4,7 @@
 //! straight from the capture and converts on the GPU), then `libx264`
 //! (CPU, YUV 4:2:0 via swscale). Low-latency settings throughout: no
 //! B-frames, no lookahead, CBR with a small VBV buffer, zero-latency
-//! tuning, IDR on demand (PLI/FIR) and a long periodic GOP as a fallback.
+//! tuning, IDR on demand (PLI/FIR) and a 2 s periodic GOP as a fallback.
 // SPDX-License-Identifier: MIT
 
 use std::sync::Once;
@@ -125,7 +125,9 @@ impl Encoder {
         ctx.set_bit_rate(s.bitrate as usize);
         ctx.set_max_bit_rate(s.bitrate as usize);
         ctx.set_max_b_frames(0);
-        ctx.set_gop(s.fps * 10);
+        // A periodic keyframe every 2 s: viewers recover from a lost
+        // keyframe (or one sealed with a superseded E2EE key) on their own.
+        ctx.set_gop(s.fps * 2);
         ctx.set_flags(codec::Flags::LOW_DELAY);
         unsafe {
             let p = ctx.as_mut_ptr();

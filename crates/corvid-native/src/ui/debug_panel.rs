@@ -109,9 +109,9 @@ impl Render for DebugPanel {
         let p = pal(cx);
         let sb = self.session.read(cx).backend.sandbox_ref().cloned();
         let Some(sb) = sb else { return div().into_any_element() };
-        let (on, rate, connected, queued, latency, auto) = {
+        let (on, rate, connected, queued, latency, auto, answer) = {
             let srv = sb.srv.borrow();
-            (srv.chatter.on, srv.chatter.rate, srv.connected, srv.queued(), srv.latency_ms, srv.auto_reply)
+            (srv.chatter.on, srv.chatter.rate, srv.connected, srv.queued(), srv.latency_ms, srv.auto_reply, srv.call_answer)
         };
         let viewing = {
             let session = self.session.read(cx);
@@ -219,6 +219,15 @@ impl Render for DebugPanel {
                             .child(self.create_button("dbg-c-user", "User", "user", cx))
                             .child(self.create_button("dbg-c-dm", "DM (name = user)", "dm", cx))
                             .child(self.create_button("dbg-c-thread", "Thread here", "thread", cx)),
+                    )
+                    .child(section("CALLS (DMs)", cx))
+                    .child(
+                        row()
+                            .child(self.button("dbg-call-alice", "Alice calls me", "call alice", cx))
+                            .child(self.button("dbg-call-group", "Group call (Cass)", format!("call cass {}", crate::demo::DM_GROUP), cx))
+                            .child(self.button("dbg-hangup", "Hang up", "hangup", cx))
+                            .child(self.button("dbg-answer", if answer { "Answer: on" } else { "Answer: off" }, if answer { "answer off" } else { "answer on" }, cx))
+                            .child(self.button("dbg-calls", "Call state", "calls", cx)),
                     )
                     .child(section("SCROLLING", cx))
                     .child(

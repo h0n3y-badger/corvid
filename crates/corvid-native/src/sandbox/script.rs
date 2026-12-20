@@ -40,6 +40,10 @@ sandbox commands (debug panel, control socket, --debug-script):
   dm USER[,USER...]                   open or create a DM / group DM
   thread CHAN USER TITLE...           create a thread (a post in a forum)
   voice USER CHAN | voice USER leave  a fake user joins / leaves voice
+  call USER [CHAN]                    USER calls you (CHAN: a group DM; default the DM with USER)
+  hangup [CHAN]                       everyone else leaves the call (default: the one ringing you)
+  answer on|off                       people you ring pick up (off: ringing times out)
+  calls                               ongoing calls, who rings, stop-ringing requests received
   jump CHAN N                         jump to the Nth message (0 = oldest)
   latency MS                          simulated REST round trip
   autoreply on|off                    someone answers what you send
@@ -441,6 +445,73 @@ pub fn exec(session: &Entity<Session>, line: &str, cx: &mut App) -> R {
                 }
                 Err(e) => (Err(e), vec![]),
             })
+        }
+        "call" => {
+            let who = arg(1)?;
+            let caller = {
+                let s = sb.store.read();
+                find_user(&s, who).filter(|u| *u != s.me.id)
+            }
+            .ok_or_else(|| format!("no other user {who:?}"))?;
+            let ch = match words.get(2) {
+                Some(c) => channel(&sb, nav, c)?,
+                None => sb.run(|srv, s| srv.dm(s, &[caller])),
+            };
+            {
+                let s = sb.store.read();
+                let c = s.channels.get(&ch).ok_or("no such channel")?;
+                if !c.kind.is_private() {
+                    return Err("call: CHAN must be a DM or group DM".into());
+                }
+                if c.kind == ChannelKind::GroupDm && !c.recipient_ids.contains(&caller) {
+                    return Err(format!("call: {} isn't in that group", s.display_name(None, caller)));
+                }
+            }
+            sb.incoming_call(cx, ch, caller);
+            let s = sb.store.read();
+            Ok(format!("{} is calling you in {}", s.display_name(None, caller), name_of(&s, ch)))
+        }
+        "hangup" => {
+            let ch = match words.get(1) {
+                Some(c) => channel(&sb, nav, c)?,
+                None => {
+                    let s = sb.store.read();
+                    let mine = s.my_voice_state().and_then(|v| v.channel_id).filter(|c| s.calls.contains_key(c));
+                    let mut any: Vec<Id> = s.calls.keys().copied().collect();
+                    any.sort();
+                    s.incoming_calls().first().copied().or(mine).or(any.first().copied()).ok_or("no call going on")?
+                }
+            };
+            sb.act(|srv, s| srv.call_hangup(s, ch));
+            Ok(format!("hung up in {}", name_of(&sb.store.read(), ch)))
+        }
+        "answer" => {
+            let on = matches!(arg(1)?, "on" | "1" | "true");
+            sb.srv.borrow_mut().call_answer = on;
+            Ok(format!("rung users {}", if on { "pick up" } else { "don't answer" }))
+        }
+        "calls" => {
+            let s = sb.store.read();
+            let srv = sb.srv.borrow();
+            let mut ids: Vec<Id> = s.calls.keys().copied().collect();
+            ids.sort();
+            let mut out: Vec<String> = ids
+                .iter()
+                .map(|c| {
+                    let call = &s.calls[c];
+                    let names = |v: Vec<Id>| v.iter().map(|u| s.display_name(None, *u)).collect::<Vec<_>>().join(", ");
+                    let inside = names(s.voice_members(*c).iter().map(|v| v.user_id).collect());
+                    format!("{}: in [{inside}] ringing [{}]", name_of(&s, *c), names(call.ringing.clone()))
+                })
+                .collect();
+            if out.is_empty() {
+                out.push("no calls".into());
+            }
+            out.push(format!("answer {} | stop-ringing requests: {}", if srv.call_answer { "on" } else { "off" }, srv.stop_ringing_log.len()));
+            for (c, us) in srv.stop_ringing_log.iter().rev().take(5) {
+                out.push(format!("  stop-ringing {} [{}]", name_of(&s, *c), us.iter().map(|u| s.display_name(None, *u)).collect::<Vec<_>>().join(", ")));
+            }
+            Ok(out.join("\n"))
         }
         "jump" => {
             let ch = channel(&sb, nav, arg(1)?)?;

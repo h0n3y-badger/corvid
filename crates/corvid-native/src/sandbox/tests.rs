@@ -467,3 +467,172 @@ fn sandbox_app_never_starts_live() {
     d.cx.run_until_parked();
     assert_eq!(corvid_discord::offline::violations(), 0);
 }
+
+// ---- DM calls -------------------------------------------------------------------
+
+use crate::demo::{DM_ALICE, DM_GROUP};
+
+const ME: Id = crate::demo::ME;
+const CASS: Id = Id(103);
+
+#[test]
+fn server_dm_call_lifecycle() {
+    let (mut s, mut srv) = world();
+    // Alice calls: the call exists with her in it, ringing us.
+    let ev = srv.call_incoming(&mut s, DM_ALICE, ALICE);
+    assert!(ev.contains(&Event::CallChanged { channel: DM_ALICE }));
+    assert_eq!(s.incoming_calls(), vec![DM_ALICE]);
+    assert_eq!(s.voice_members(DM_ALICE).len(), 1);
+    // Declining is recorded and stops ringing us; the call goes on.
+    srv.call_stop_ringing(&mut s, DM_ALICE, &[ME], true);
+    assert_eq!(srv.stop_ringing_log, vec![(DM_ALICE, vec![ME])]);
+    assert!(s.incoming_calls().is_empty());
+    assert!(s.call(DM_ALICE).is_some());
+    // We join after all; she leaves; we leave: the call ends.
+    srv.voice(&mut s, ME, None, Some(DM_ALICE), false, false);
+    srv.voice(&mut s, ALICE, None, None, false, false);
+    assert!(s.calls.contains_key(&DM_ALICE), "we're still in it");
+    srv.voice(&mut s, ME, None, None, false, false);
+    assert!(!s.calls.contains_key(&DM_ALICE), "last one out ends the call");
+    // Our own call in the group: created when we join, then rung.
+    srv.voice(&mut s, ME, None, Some(DM_GROUP), false, false);
+    assert!(s.calls[&DM_GROUP].ringing.is_empty());
+    let (rung, _) = srv.call_ring(&mut s, DM_GROUP, None);
+    assert_eq!(rung.len(), 3);
+    assert_eq!(s.calls[&DM_GROUP].ringing.len(), 3);
+    assert!(s.incoming_calls().is_empty(), "our own call doesn't ring us");
+    // A rung user joining stops their ringing.
+    srv.voice(&mut s, CASS, None, Some(DM_GROUP), false, false);
+    assert!(!s.calls[&DM_GROUP].is_ringing(CASS));
+    // No call, nothing to ring.
+    assert!(srv.call_ring(&mut s, DM_ALICE, None).0.is_empty());
+}
+
+fn incoming(d: &mut Demo) -> Option<Id> {
+    let s = d.session.clone();
+    d.cx.update(|cx| s.read(cx).incoming_call())
+}
+
+fn probe(d: &mut Demo, id: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    d.settle();
+    let m = d.main.clone();
+    d.cx.update(|cx| m.read(cx).probe(id))
+}
+
+fn read<R>(d: &mut Demo, f: impl FnOnce(&crate::session::Session, &Store) -> R) -> R {
+    let s = d.session.clone();
+    d.cx.update(|cx| {
+        let session = s.read(cx);
+        let st = session.store();
+        f(session, &st)
+    })
+}
+
+/// `call alice` rings us: the popup shows; clicking Accept joins the call
+/// and opens the DM call view; the popup goes away.
+#[test]
+fn incoming_call_popup_accept_opens_call_view() {
+    let mut d = demo(false);
+    exec(&mut d, "call alice").unwrap();
+    assert_eq!(incoming(&mut d), Some(DM_ALICE));
+    assert!(probe(&mut d, "incoming-decline").is_some());
+    let accept = probe(&mut d, "incoming-accept").expect("the popup is painted");
+    d.click(accept.center(), 1);
+    wait(&mut d, 100);
+    let (chan, open, nav, inside, ringing) = read(&mut d, |s, st| {
+        (s.voice.channel, s.call.open, s.nav.channel, st.voice_members(DM_ALICE).iter().map(|v| v.user_id).collect::<Vec<_>>(), st.calls.get(&DM_ALICE).map(|c| c.ringing.clone()))
+    });
+    assert_eq!(chan, Some(DM_ALICE));
+    assert!(open, "the call view opens");
+    assert_eq!(nav, Some(DM_ALICE), "on the DM");
+    assert!(inside.contains(&ME) && inside.contains(&ALICE));
+    assert_eq!(ringing, Some(vec![]), "joining stopped ringing us");
+    assert_eq!(incoming(&mut d), None);
+    assert!(probe(&mut d, "incoming-accept").is_none(), "popup gone");
+    // Hanging up ends it for us; the 1:1 call ends.
+    let s = d.session.clone();
+    d.cx.update(|cx| s.update(cx, |s, cx| s.leave_voice(cx)));
+    wait(&mut d, 1000);
+    assert!(read(&mut d, |_, st| !st.calls.contains_key(&DM_ALICE)));
+}
+
+/// Decline: the popup goes at once, stop-ringing reaches the server with
+/// our id, the call goes on (Join Call); `hangup` ends it.
+#[test]
+fn incoming_call_decline_sends_stop_ringing() {
+    let mut d = demo(false);
+    exec(&mut d, "call alice").unwrap();
+    let decline = probe(&mut d, "incoming-decline").expect("the popup is painted");
+    d.click(decline.center(), 1);
+    assert_eq!(incoming(&mut d), None, "hidden at once");
+    assert!(probe(&mut d, "incoming-decline").is_none());
+    wait(&mut d, 300);
+    assert_eq!(sandbox(&mut d).srv.borrow().stop_ringing_log, vec![(DM_ALICE, vec![ME])]);
+    assert!(read(&mut d, |s, st| st.call(DM_ALICE).is_some_and(|c| !c.is_ringing(ME)) && s.voice.channel.is_none()));
+    exec(&mut d, "hangup").unwrap();
+    wait(&mut d, 50);
+    assert!(read(&mut d, |_, st| !st.calls.contains_key(&DM_ALICE)));
+    // Unanswered, ringing stops by itself and the popup goes.
+    exec(&mut d, "call alice").unwrap();
+    assert!(probe(&mut d, "incoming-accept").is_some());
+    wait(&mut d, super::INCOMING_RING_MS + 100);
+    assert_eq!(incoming(&mut d), None);
+    assert!(probe(&mut d, "incoming-accept").is_none());
+    // The call itself ending hides the popup too.
+    exec(&mut d, "hangup").unwrap();
+    exec(&mut d, "call bram").unwrap();
+    assert!(probe(&mut d, "incoming-accept").is_some());
+    exec(&mut d, "hangup").unwrap();
+    wait(&mut d, 50);
+    assert!(probe(&mut d, "incoming-accept").is_none());
+}
+
+/// A group call ringing us: the popup names the group; accepted, the
+/// others who haven't joined show as ringing.
+#[test]
+fn incoming_group_call() {
+    let mut d = demo(false);
+    exec(&mut d, &format!("call cass {DM_GROUP}")).unwrap();
+    assert_eq!(incoming(&mut d), Some(DM_GROUP));
+    let s = d.session.clone();
+    d.cx.update(|cx| s.update(cx, |s, cx| s.accept_call(DM_GROUP, cx)));
+    wait(&mut d, 100);
+    let ringing = read(&mut d, |_, st| st.calls[&DM_GROUP].ringing.clone());
+    assert_eq!(ringing.len(), 2, "the other two still ring: {ringing:?}");
+    assert!(!ringing.contains(&ME));
+}
+
+/// Our call: it rings Alice ("Ringing…"), she picks up after 1.5 s. With
+/// answering off the ringing times out and "Ring again" rings again.
+#[test]
+fn outgoing_call_rings_then_connects() {
+    let mut d = demo(false);
+    let s = d.session.clone();
+    d.cx.update(|cx| s.update(cx, |s, cx| s.start_call(DM_ALICE, cx)));
+    wait(&mut d, 300);
+    let (open, ringing, inside) = read(&mut d, |s, st| (s.call.open, st.calls.get(&DM_ALICE).map(|c| c.ringing.clone()), st.voice_members(DM_ALICE).len()));
+    assert!(open);
+    assert_eq!(ringing, Some(vec![ALICE]), "ringing Alice");
+    assert_eq!(inside, 1, "just us");
+    d.settle(); // the call view renders the ringing tile
+    wait(&mut d, super::RING_ANSWER_MS);
+    let (ringing, inside) = read(&mut d, |_, st| (st.calls[&DM_ALICE].ringing.clone(), st.voice_members(DM_ALICE).len()));
+    assert!(ringing.is_empty());
+    assert_eq!(inside, 2, "Alice picked up");
+    d.settle();
+    // We hang up; she does too; the call ends.
+    d.cx.update(|cx| s.update(cx, |s, cx| s.leave_voice(cx)));
+    wait(&mut d, 1000);
+    assert!(read(&mut d, |_, st| !st.calls.contains_key(&DM_ALICE)));
+    // Nobody answers: ringing times out, then ring again.
+    exec(&mut d, "answer off").unwrap();
+    d.cx.update(|cx| s.update(cx, |s, cx| s.start_call(DM_ALICE, cx)));
+    wait(&mut d, 300);
+    assert_eq!(read(&mut d, |_, st| st.calls[&DM_ALICE].ringing.clone()), vec![ALICE]);
+    wait(&mut d, super::RING_TIMEOUT_MS);
+    assert!(read(&mut d, |_, st| st.calls[&DM_ALICE].ringing.is_empty()));
+    d.settle(); // the Ring button tile
+    d.cx.update(|cx| s.update(cx, |s, cx| s.ring_again(DM_ALICE, None, cx)));
+    wait(&mut d, 300);
+    assert_eq!(read(&mut d, |_, st| st.calls[&DM_ALICE].ringing.clone()), vec![ALICE]);
+}

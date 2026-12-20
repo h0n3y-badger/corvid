@@ -53,6 +53,16 @@ pub struct Server {
     pub bios: HashMap<Id, String>,
     /// Messages whose hand-built demo AST is out of date (edited).
     pub stale_ast: Vec<Id>,
+    /// Rung users pick up (after 1.5 s; in group DMs the second one a
+    /// second later, the rest never). Off: nobody answers and ringing times
+    /// out, to try "Ring again".
+    pub call_answer: bool,
+    /// `POST /channels/{id}/call/stop-ringing` requests received
+    /// (channel, recipients), oldest first.
+    pub stop_ringing_log: Vec<(Id, Vec<Id>)>,
+    /// Bumped on every ring of a channel: timers of an older ring see a
+    /// different value and do nothing.
+    pub ring_epoch: HashMap<Id, u64>,
     /// State changed since the last save.
     pub dirty: bool,
 }
@@ -83,6 +93,9 @@ impl Server {
             bios: HashMap::new(),
             stale_ast: vec![],
             dirty: false,
+            call_answer: true,
+            stop_ringing_log: vec![],
+            ring_epoch: HashMap::new(),
         }
     }
 
@@ -517,9 +530,113 @@ impl Server {
         ev
     }
 
+    /// A voice state change. In DMs / group DMs this also runs the call:
+    /// the first one in creates it (CALL_CREATE), a rung user joining stops
+    /// their ringing (CALL_UPDATE) and the last one out ends it (CALL_DELETE),
+    /// as Discord does.
     pub fn voice(&mut self, s: &mut Store, user: Id, guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool) -> Vec<Event> {
+        let before = s.voice_states.values().find_map(|m| m.get(&user)).and_then(|v| v.channel_id);
         let session = if user == s.me.id { "sandbox".to_owned() } else { format!("s{user}") };
-        self.gw(s, "VOICE_STATE_UPDATE", json!({ "user_id": user, "guild_id": guild, "channel_id": channel, "session_id": session, "self_mute": mute, "self_deaf": deaf }))
+        let mut ev = self.gw(s, "VOICE_STATE_UPDATE", json!({ "user_id": user, "guild_id": guild, "channel_id": channel, "session_id": session, "self_mute": mute, "self_deaf": deaf }));
+        let private = |s: &Store, c: Id| s.channels.get(&c).is_some_and(|c| c.kind.is_private());
+        if let Some(c) = channel.filter(|c| private(s, *c)) {
+            match s.calls.get(&c) {
+                None => {
+                    let msg = self.next_id();
+                    ev.extend(self.gw(s, "CALL_CREATE", json!({ "channel_id": c, "message_id": msg, "region": "sandbox", "ringing": [], "voice_states": [] })));
+                }
+                Some(call) if call.is_ringing(user) => {
+                    let ringing: Vec<Id> = call.ringing.iter().copied().filter(|u| *u != user).collect();
+                    ev.extend(self.call_update(s, c, ringing));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(b) = before.filter(|b| Some(*b) != channel && private(s, *b))
+            && s.voice_members(b).is_empty()
+            && s.calls.contains_key(&b)
+        {
+            ev.extend(self.gw(s, "CALL_DELETE", json!({ "channel_id": b })));
+        }
+        ev
+    }
+
+    fn call_update(&mut self, s: &mut Store, ch: Id, ringing: Vec<Id>) -> Vec<Event> {
+        let (msg, region) = s.calls.get(&ch).map(|c| (c.message_id, c.region.clone())).unwrap_or_default();
+        self.gw(s, "CALL_UPDATE", json!({ "channel_id": ch, "message_id": msg, "region": region, "ringing": ringing }))
+    }
+
+    /// `POST /channels/{id}/call/ring`: ring `users` (None = every recipient
+    /// not in the call). Returns who is now rung; nothing without a call.
+    pub fn call_ring(&mut self, s: &mut Store, ch: Id, users: Option<Vec<Id>>) -> (Vec<Id>, Vec<Event>) {
+        let Some(call) = s.calls.get(&ch) else { return (vec![], vec![]) };
+        let inside: Vec<Id> = s.voice_members(ch).iter().map(|v| v.user_id).collect();
+        let me = s.me.id;
+        let recipients = s.channels.get(&ch).map(|c| c.recipient_ids.clone()).unwrap_or_default();
+        let rung: Vec<Id> = users.unwrap_or(recipients).into_iter().filter(|u| *u != me && !inside.contains(u)).collect();
+        let mut ringing = call.ringing.clone();
+        for u in &rung {
+            if !ringing.contains(u) {
+                ringing.push(*u);
+            }
+        }
+        *self.ring_epoch.entry(ch).or_default() += 1;
+        let ev = self.call_update(s, ch, ringing);
+        (rung, ev)
+    }
+
+    /// `POST /channels/{id}/call/stop-ringing` (recorded), or the server's
+    /// own ring timeout (`record` false).
+    pub fn call_stop_ringing(&mut self, s: &mut Store, ch: Id, users: &[Id], record: bool) -> Vec<Event> {
+        if record {
+            self.stop_ringing_log.push((ch, users.to_vec()));
+        }
+        let Some(call) = s.calls.get(&ch) else { return vec![] };
+        if !call.ringing.iter().any(|u| users.contains(u)) {
+            return vec![];
+        }
+        let ringing: Vec<Id> = call.ringing.iter().copied().filter(|u| !users.contains(u)).collect();
+        self.call_update(s, ch, ringing)
+    }
+
+    /// `caller` starts a call in `ch` and it rings everyone else (us too).
+    /// Joining an existing call just rings us.
+    pub fn call_incoming(&mut self, s: &mut Store, ch: Id, caller: Id) -> Vec<Event> {
+        let me = s.me.id;
+        let mut ringing: Vec<Id> = s.channels.get(&ch).map(|c| c.recipient_ids.iter().copied().filter(|u| *u != caller).collect()).unwrap_or_default();
+        ringing.insert(0, me);
+        *self.ring_epoch.entry(ch).or_default() += 1;
+        let inside: Vec<Id> = s.voice_members(ch).iter().map(|v| v.user_id).collect();
+        ringing.retain(|u| !inside.contains(u));
+        if s.calls.contains_key(&ch) {
+            let mut ev = if inside.contains(&caller) { vec![] } else { self.voice(s, caller, None, Some(ch), false, false) };
+            let mut r = s.calls.get(&ch).map(|c| c.ringing.clone()).unwrap_or_default();
+            for u in ringing {
+                if !r.contains(&u) {
+                    r.push(u);
+                }
+            }
+            ev.extend(self.call_update(s, ch, r));
+            return ev;
+        }
+        let msg = self.next_id();
+        let vs = json!({ "user_id": caller, "channel_id": ch, "session_id": format!("s{caller}"), "self_mute": false, "self_deaf": false });
+        self.gw(s, "CALL_CREATE", json!({ "channel_id": ch, "message_id": msg, "region": "sandbox", "ringing": ringing, "voice_states": [vs] }))
+    }
+
+    /// Everyone but us leaves the call in `ch` (it ends if we're not in it).
+    pub fn call_hangup(&mut self, s: &mut Store, ch: Id) -> Vec<Event> {
+        let me = s.me.id;
+        let others: Vec<Id> = s.voice_members(ch).iter().map(|v| v.user_id).filter(|u| *u != me).collect();
+        let mut ev = vec![];
+        for u in others {
+            ev.extend(self.voice(s, u, None, None, false, false));
+        }
+        // Rung, nobody left to ring for.
+        if s.voice_members(ch).is_empty() && s.calls.contains_key(&ch) {
+            ev.extend(self.gw(s, "CALL_DELETE", json!({ "channel_id": ch })));
+        }
+        ev
     }
 
     // ---- structure: guilds, channels, users, DMs, threads ---------------------

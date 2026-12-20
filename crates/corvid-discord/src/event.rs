@@ -40,6 +40,9 @@ pub enum Event {
     MemberListChanged { guild: Id },
     RelationshipsChanged,
     VoiceStatesChanged { server: Id },
+    /// A DM / group DM call started, changed (ringing, region) or ended:
+    /// read `Store::calls`.
+    CallChanged { channel: Id },
     /// Our voice server is ready: hand this to corvid-voice.
     VoiceServer(VoiceConnectInfo),
     /// Go Live stream lifecycle (see `crate::stream`).

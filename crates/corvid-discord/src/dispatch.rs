@@ -284,6 +284,8 @@ impl Dispatcher {
             }
             "VOICE_STATE_UPDATE" => self.voice_state(s, d, &mut ev),
             "VOICE_SERVER_UPDATE" => self.voice_server(s, d, &mut ev),
+            "CALL_CREATE" | "CALL_UPDATE" => self.call_upsert(s, t == "CALL_CREATE", d, &mut ev),
+            "CALL_DELETE" => self.call_delete(s, d, &mut ev),
             t if t.starts_with("STREAM_") => {
                 crate::stream::dispatch(t, d, &mut ev);
             }
@@ -671,6 +673,60 @@ impl Dispatcher {
             user_id: me,
         }));
         self.pending_voice = None;
+    }
+
+    // ---- DM / group DM calls ----------------------------------------------
+
+    /// CALL_CREATE / CALL_UPDATE: `{channel_id, message_id, region, ringing,
+    /// voice_states (create only), unavailable}`. A fresh connection gets a
+    /// CALL_CREATE for every ongoing call after READY.
+    fn call_upsert(&mut self, s: &mut Store, create: bool, d: &Value, ev: &mut Vec<Event>) {
+        let Some(ch) = get_id(d, "channel_id") else { return };
+        let c = s.calls.entry(ch).or_insert_with(|| Call { channel_id: ch, ..Default::default() });
+        if let Some(m) = get_id(d, "message_id") {
+            c.message_id = Some(m);
+        }
+        if let Some(r) = d.get("region").and_then(Value::as_str) {
+            c.region = Some(r.to_owned());
+        }
+        if d.get("ringing").is_some() {
+            c.ringing = arr(d, "ringing").filter_map(vid).collect();
+        }
+        c.unavailable = bool_of(d, "unavailable");
+        if create {
+            for v in arr(d, "voice_states") {
+                let mut v = v.clone();
+                if v.get("channel_id").is_none_or(Value::is_null) {
+                    v["channel_id"] = Value::String(ch.to_string());
+                }
+                self.voice_state(s, &v, ev);
+            }
+        }
+        ev.push(Event::CallChanged { channel: ch });
+    }
+
+    /// CALL_DELETE: the call ended (everyone left), or with `unavailable`
+    /// its voice server went down and it will come back.
+    fn call_delete(&mut self, s: &mut Store, d: &Value, ev: &mut Vec<Event>) {
+        let Some(ch) = get_id(d, "channel_id") else { return };
+        if bool_of(d, "unavailable") {
+            if let Some(c) = s.calls.get_mut(&ch) {
+                c.unavailable = true;
+            }
+        } else {
+            s.calls.remove(&ch);
+            // Stale participants go with it; our own state stays until our
+            // VOICE_STATE_UPDATE says otherwise (the voice session owns it).
+            let me = s.me.id;
+            if let Some(m) = s.voice_states.get_mut(&ch) {
+                m.retain(|u, _| *u == me);
+                if m.is_empty() {
+                    s.voice_states.remove(&ch);
+                }
+                ev.push(Event::VoiceStatesChanged { server: ch });
+            }
+        }
+        ev.push(Event::CallChanged { channel: ch });
     }
 }
 

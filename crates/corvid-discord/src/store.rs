@@ -73,6 +73,8 @@ pub struct Store {
     pub presences: HashMap<Id, Presence>,
     /// guild (or DM channel id for calls) -> user -> state.
     pub voice_states: HashMap<Id, HashMap<Id, VoiceState>>,
+    /// DM / group DM calls by channel (CALL_CREATE .. CALL_DELETE).
+    pub calls: HashMap<Id, Call>,
     pub relationships: HashMap<Id, Relationship>,
     pub guild_settings: HashMap<Id, GuildNotifySettings>,
     /// channel -> user -> typing started (Unix ms). Expire after 10 s.
@@ -233,6 +235,21 @@ impl Store {
     /// Our own voice state, if we are in a call anywhere.
     pub fn my_voice_state(&self) -> Option<&VoiceState> {
         self.voice_states.values().find_map(|m| m.get(&self.me.id)).filter(|v| v.channel_id.is_some())
+    }
+
+    /// The ongoing DM / group DM call in `channel`: Discord's call object
+    /// with at least one participant or someone being rung.
+    pub fn call(&self, channel: Id) -> Option<&Call> {
+        self.calls.get(&channel).filter(|c| !c.ringing.is_empty() || !self.voice_members(channel).is_empty())
+    }
+
+    /// Calls ringing us that we are not in (incoming calls), oldest first.
+    pub fn incoming_calls(&self) -> Vec<Id> {
+        let me = self.me.id;
+        let mine = self.my_voice_state().and_then(|v| v.channel_id);
+        let mut v: Vec<Id> = self.calls.values().filter(|c| c.is_ringing(me) && mine != Some(c.channel_id)).map(|c| c.channel_id).collect();
+        v.sort();
+        v
     }
 
     /// Custom emoji usable by us: (guild, emoji). Without Nitro only the

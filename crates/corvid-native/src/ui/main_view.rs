@@ -17,10 +17,10 @@ use crate::ui::rail::GuildRail;
 use crate::ui::settings_view::{SettingsEvent, SettingsView};
 use crate::ui::sidebar::Sidebar;
 use crate::ui::switcher::{QuickSwitcher as SwitcherView, SwitcherClosed};
-use crate::ui::widgets::icon_button;
-use corvid_discord::model::Id;
+use crate::ui::widgets::{avatar, icon_button};
+use corvid_discord::model::{ChannelKind, Id};
 use corvid_discord::Token;
-use gpui::{div, img, prelude::*, px, AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ObjectFit, ScrollDelta, SharedString, Window};
+use gpui::{div, img, prelude::*, pulsating_between, px, Animation, AnimationExt as _, AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ObjectFit, ScrollDelta, SharedString, Window};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::notification::Notification;
 use gpui_component::WindowExt;
@@ -61,6 +61,8 @@ pub struct MainView {
     title: String,
     first_frame: bool,
     focus: FocusHandle,
+    /// Painted bounds of popup buttons (tests click them).
+    probes: Rc<std::cell::RefCell<std::collections::HashMap<&'static str, gpui::Bounds<gpui::Pixels>>>>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -116,7 +118,7 @@ impl MainView {
                 for e in &ch.errors {
                     window.push_notification(Notification::error(e.clone()), cx);
                 }
-                if ch.nav || ch.all || ch.channels {
+                if ch.nav || ch.all || ch.channels || ch.calls {
                     cx.notify();
                 }
                 let _ = this;
@@ -131,7 +133,7 @@ impl MainView {
             }),
         ];
         session.update(cx, |s, _| s.window_active = window.is_window_active());
-        MainView { session, cfg, token, rail, sidebar, chat, forum, home, call, overlay: Overlay::None, debug: None, title: String::new(), first_frame: true, focus: cx.focus_handle(), _subs: subs }
+        MainView { session, cfg, token, rail, sidebar, chat, forum, home, call, overlay: Overlay::None, debug: None, title: String::new(), first_frame: true, focus: cx.focus_handle(), probes: Rc::default(), _subs: subs }
     }
 
     fn request(&mut self, req: UiRequest, window: &mut Window, cx: &mut Context<Self>) {
@@ -360,6 +362,112 @@ impl MainView {
             .into_any_element()
     }
 
+
+    /// The incoming call popup: caller (or group), Decline and Accept. Sits
+    /// above everything, overlays included; only the card takes clicks.
+    fn incoming_call(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = pal(cx);
+        let session = self.session.read(cx);
+        let ch = session.incoming_call()?;
+        let caller = session.caller(ch);
+        let s = session.store();
+        let c = s.channels.get(&ch)?;
+        let group = c.kind == ChannelKind::GroupDm;
+        let who = caller.or_else(|| c.recipient_ids.first().copied());
+        let who_name = who.map(|u| s.display_name(None, u)).unwrap_or_else(|| s.channel_name(ch));
+        let (title, sub): (SharedString, SharedString) = if group {
+            (s.channel_name(ch).into(), format!("{who_name} is calling…").into())
+        } else {
+            (who_name.into(), "Incoming call…".into())
+        };
+        let user = who.and_then(|u| s.users.get(&u).cloned()).unwrap_or_default();
+        drop(s);
+        let images = session.images.read(cx);
+        let pic: AnyElement = if group {
+            div().size(px(80.)).rounded_full().bg(p.accent).flex().items_center().justify_center().child(icons::icon(icons::USERS, 40., p.accent_fg)).into_any_element()
+        } else {
+            avatar(images, &p, &user, 80., None, p.rail, false)
+        };
+        let ring = div()
+            .rounded_full()
+            .border_4()
+            .border_color(p.success)
+            .child(pic)
+            .with_animation("incoming-ring", Animation::new(std::time::Duration::from_millis(1400)).repeat().with_easing(pulsating_between(0.4, 1.0)), |d, t| d.opacity(t));
+        let probes = self.probes.clone();
+        let button = |id: &'static str, icon: &'static str, bg: gpui::Hsla, tip: &'static str| {
+            let probes = probes.clone();
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(52.))
+                .rounded_full()
+                .bg(bg)
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .child(icons::icon(icon, 24., gpui::white()))
+                .child(gpui::canvas(move |b, _, _| probes.borrow_mut().insert(id, b), |_, _, _, _| {}).absolute().size_full())
+                .tooltip(crate::ui::widgets::tooltip(tip))
+        };
+        let w1 = self.session.downgrade();
+        let w2 = self.session.downgrade();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(72.))
+                .child(
+                    div()
+                        .id("incoming-call")
+                        .occlude()
+                        .w(px(280.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(22.))
+                        .rounded(px(12.))
+                        .bg(p.rail)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow_lg()
+                        .child(ring)
+                        .child(div().pt(px(4.)).max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(p.header).child(title))
+                        .child(div().text_size(px(13.)).text_color(p.text_muted).child(sub))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(40.))
+                                .pt(px(10.))
+                                .child(button("incoming-decline", icons::PHONE_OFF, p.danger, "Decline").on_click(move |_, _, cx| {
+                                    if let Some(s) = w1.upgrade() {
+                                        s.update(cx, |s, cx| s.decline_call(ch, cx));
+                                    }
+                                }))
+                                .child(button("incoming-accept", icons::PHONE, p.success, "Accept").on_click(move |_, _, cx| {
+                                    if let Some(s) = w2.upgrade() {
+                                        s.update(cx, |s, cx| s.accept_call(ch, cx));
+                                    }
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Test hook: where a popup button was last painted.
+    #[cfg(test)]
+    pub fn probe(&self, id: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.probes.borrow().get(id).copied()
+    }
+
     fn confirm_url(&self, url: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let u = url.to_owned();
@@ -422,6 +530,8 @@ impl Render for MainView {
             }
         }
         self.update_title(window, cx);
+        // Probes are re-recorded by this frame's prepaint.
+        self.probes.borrow_mut().clear();
         let home = self.session.read(cx).nav.guild.is_none() && self.session.read(cx).nav.channel.is_none();
         let in_call = self.session.read(cx).call.open && self.session.read(cx).voice.channel.is_some();
         let forum_ch = {
@@ -453,6 +563,7 @@ impl Render for MainView {
         let ptt2 = ptt.clone();
         let session_k = self.session.clone();
         let session_k2 = self.session.clone();
+        let incoming = self.incoming_call(cx);
         div()
             .id("main")
             .track_focus(&self.focus)
@@ -517,5 +628,6 @@ impl Render for MainView {
             .child(center)
             .when_some(self.debug.as_ref().map(|(v, _)| v.clone()), |d, v| d.child(div().absolute().top_0().right_0().h_full().child(v)))
             .children(overlay)
+            .children(incoming)
     }
 }

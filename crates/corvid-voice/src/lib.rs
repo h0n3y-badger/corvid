@@ -61,6 +61,7 @@ mod net_tests;
 mod netvideo;
 mod proto;
 mod rx;
+mod soundshare;
 pub mod video;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,6 +156,8 @@ pub(crate) struct Shared {
     pub deaf: AtomicBool,
     pub ptt: AtomicBool,
     pub stop: AtomicBool,
+    /// Go Live: stop sending stream audio (soundshare) without ending it.
+    pub stream_audio_off: AtomicBool,
 }
 
 /// Which threads a connection runs besides the network.
@@ -162,6 +165,8 @@ pub(crate) struct Shared {
 pub(crate) struct Threads {
     pub mic: bool,
     pub speakers: bool,
+    /// Go Live sender: capture other apps' playback as stream audio.
+    pub soundshare: bool,
 }
 
 /// A Go Live stream's voice server, from STREAM_CREATE +
@@ -252,7 +257,7 @@ impl VoiceHandle {
     pub fn connect_with_board(info: VoiceConnectInfo, config: VoiceConfig, board: Arc<FrameBoard>) -> (VoiceHandle, async_channel::Receiver<VoiceEvent>) {
         let mut cfg = net::NetConfig::from_info(&info);
         cfg.media = MediaCfg { video: true, streams: vec!["video"], sink_wants: true, ..Default::default() };
-        Self::connect_inner(cfg, config, board, Threads { mic: true, speakers: true }, VideoKey::LocalCamera, Box::new(|u| u.map(VideoKey::Camera)))
+        Self::connect_inner(cfg, config, board, Threads { mic: true, speakers: true, soundshare: false }, VideoKey::LocalCamera, Box::new(|u| u.map(VideoKey::Camera)))
     }
 
     /// Open a Go Live stream connection (second voice connection to the
@@ -277,9 +282,10 @@ impl VoiceHandle {
                 default_sender: (role == StreamRole::Watch).then_some(owner),
                 codecs: vec![],
                 sink_wants: role == StreamRole::Watch,
+                send_only: role == StreamRole::Send,
             },
         };
-        let threads = Threads { mic: false, speakers: role == StreamRole::Watch };
+        let threads = Threads { mic: false, speakers: role == StreamRole::Watch, soundshare: role == StreamRole::Send };
         Self::connect_inner(cfg, config, board, threads, VideoKey::LocalScreen, Box::new(move |_| Some(VideoKey::Stream(owner))))
     }
 
@@ -324,6 +330,11 @@ impl VoiceHandle {
         if let Err(e) = spawned {
             let _ = ev_tx.try_send(VoiceEvent::Disconnected(format!("voice thread: {e}")));
         }
+        if threads.soundshare
+            && let Err(e) = soundshare::spawn(shared.clone(), tx_send.clone(), ev_tx.clone())
+        {
+            let _ = ev_tx.try_send(VoiceEvent::Error(format!("stream audio thread: {e}")));
+        }
         if threads.mic
             && let Err(e) = audio::spawn_capture(shared.clone(), cap_ctl_rx, config.clone(), tx_send, ev_tx.clone())
         {
@@ -356,6 +367,11 @@ impl VoiceHandle {
     /// voice state with `self_mute`.
     pub fn set_mute(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Go Live sender: share (default) or withhold other apps' audio.
+    pub fn set_stream_audio(&self, on: bool) {
+        self.shared.stream_audio_off.store(!on, Ordering::Relaxed);
     }
 
     /// No audio output, and (like Discord) no transmission either. The
@@ -465,6 +481,6 @@ pub fn devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
 #[cfg(test)]
 impl VoiceHandle {
     pub(crate) fn connect_test(cfg: net::NetConfig, config: VoiceConfig, audio: bool) -> (VoiceHandle, async_channel::Receiver<VoiceEvent>) {
-        Self::connect_inner(cfg, config, FrameBoard::new(), Threads { mic: audio, speakers: audio }, VideoKey::LocalCamera, Box::new(|u| u.map(VideoKey::Camera)))
+        Self::connect_inner(cfg, config, FrameBoard::new(), Threads { mic: audio, speakers: audio, soundshare: false }, VideoKey::LocalCamera, Box::new(|u| u.map(VideoKey::Camera)))
     }
 }

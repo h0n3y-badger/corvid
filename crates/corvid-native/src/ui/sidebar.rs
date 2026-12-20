@@ -343,6 +343,10 @@ impl Sidebar {
             let unread = s.is_unread(c) && !s.is_channel_muted(c);
             let mentions = s.mention_count(c);
             let name: SharedString = s.channel_name(c).into();
+            // A call going on: green phone; ringing us: a bell.
+            let in_call_here = session.voice.channel == Some(c);
+            let call_on = !s.voice_members(c).is_empty();
+            let rings_me = s.calls.get(&c).is_some_and(|k| k.is_ringing(s.me.id)) && !in_call_here;
             let (icon, sub): (AnyElement, Option<SharedString>) = if ch.kind == ChannelKind::GroupDm {
                 let icon = div().size(px(32.)).rounded_full().bg(p.accent).flex().items_center().justify_center().child(icons::icon(icons::USERS, 18., p.accent_fg)).into_any_element();
                 (icon, Some(format!("{} Members", ch.recipient_ids.len() + 1).into()))
@@ -387,6 +391,17 @@ impl Sidebar {
                             )
                             .when_some(sub, |d, sub| d.child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(p.text_faint).child(sub))),
                     )
+                    .when(call_on || rings_me, |d| {
+                        let tip = if rings_me { "Incoming call" } else if in_call_here { "You're in this call" } else { "Call in progress — open the DM to join" };
+                        d.child(
+                            div()
+                                .id(("dm-call", c.0))
+                                .debug_selector(move || format!("dm-call-{c}"))
+                                .flex_none()
+                                .child(icons::icon(if rings_me { icons::BELL } else { icons::PHONE }, 16., p.success))
+                                .tooltip(tooltip(tip)),
+                        )
+                    })
                     .when(mentions > 0, |d| d.child(badge(&p, mentions)))
                     .on_click(move |_, _, cx| {
                         if let Some(s) = weak.upgrade() {

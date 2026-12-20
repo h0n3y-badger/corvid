@@ -41,6 +41,9 @@ pub struct MediaCfg {
     pub codecs: Vec<VideoCodecDesc>,
     /// Send op 15 `{"any": 100}` after connecting (receive all video).
     pub sink_wants: bool,
+    /// Go Live sender: nothing on this connection is ours to play, so
+    /// incoming media is ignored (never decrypted).
+    pub send_only: bool,
 }
 
 /// Start/stop sending video on this connection.
@@ -74,6 +77,11 @@ pub struct SendStats {
     pub encode_time_sum: Duration,
     pub width: u32,
     pub height: u32,
+    /// Encoded frames the net task dropped instead of sending, by reason.
+    pub drop_codec: u64,
+    pub drop_transport: u64,
+    pub drop_e2ee: u64,
+    pub drop_no_slot: u64,
 }
 
 /// The net task's end of the video plumbing.

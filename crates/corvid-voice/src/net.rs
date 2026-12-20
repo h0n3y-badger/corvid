@@ -601,6 +601,12 @@ impl Session {
             }
             Incoming::Other(_) => {}
         }
+        if self.dave.take_key_changed() && self.vtx.is_some() {
+            // Frames sealed with the old key are undecodable for whoever
+            // just joined: restart the picture with the new key.
+            log::info!("video: E2EE key changed, sending a keyframe");
+            io.video.keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.report_e2ee(io);
         Ok(())
     }
@@ -651,7 +657,8 @@ impl Session {
                 };
                 if !self.speaking_sent && pkt != OPUS_SILENCE {
                     self.speaking_sent = true;
-                    ws_send(ws, proto::speaking(self.ssrc, proto::SPEAKING_MICROPHONE)).await?;
+                    let flag = if self.cfg.media.send_only { proto::SPEAKING_SOUNDSHARE } else { proto::SPEAKING_MICROPHONE };
+                    ws_send(ws, proto::speaking(self.ssrc, flag)).await?;
                 }
                 let now = Instant::now();
                 let step = match self.last_tx {
@@ -709,7 +716,7 @@ impl Session {
             }
             return Ok(());
         }
-        if rin.ssrc == self.ssrc {
+        if rin.ssrc == self.ssrc || self.cfg.media.send_only {
             return Ok(());
         }
         let user = self.ssrc_users.get(&rin.ssrc).copied();
@@ -750,12 +757,12 @@ impl Session {
             return Ok(());
         };
         let Some(tx) = VideoTx::new(&sd, &ctl) else { return Ok(()) };
-        ws_send(ws, proto::video(self.ssrc, Some(&tx.send))).await?;
         if self.cfg.media.streams.contains(&"screen") {
-            // Go Live connections announce themselves as speaking, like the
-            // official clients do before media flows.
-            ws_send(ws, proto::speaking(self.ssrc, proto::SPEAKING_MICROPHONE)).await?;
+            // Go Live connections announce themselves as (soundshare)
+            // speaking before the stream goes active, like working senders.
+            ws_send(ws, proto::speaking(self.ssrc, proto::SPEAKING_SOUNDSHARE)).await?;
         }
+        ws_send(ws, proto::video(self.ssrc, Some(&tx.send))).await?;
         self.vtx = Some(tx);
         io.video.keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -780,14 +787,43 @@ impl Session {
     }
 
     async fn on_video_tx(&mut self, frame: EncodedFrame, io: &mut NetIo) -> Result<(), Exit> {
-        let Some(codec) = self.video_codec else { return Ok(()) };
-        if frame.codec != codec || self.cipher.is_none() || self.udp.is_none() {
+        // Every early return is counted (SendStats::drop_*), so the encoder's
+        // periodic "video send" log shows why nothing reaches the wire.
+        let drop = |io: &NetIo, f: fn(&mut netvideo::SendStats) -> &mut u64| -> u64 {
+            io.video.stats.lock().map(|mut s| {
+                let c = f(&mut s);
+                *c += 1;
+                *c
+            })
+            .unwrap_or(0)
+        };
+        let Some(codec) = self.video_codec else {
+            drop(io, |s| &mut s.drop_codec);
+            return Ok(());
+        };
+        if frame.codec != codec {
+            drop(io, |s| &mut s.drop_codec);
+            return Ok(());
+        }
+        if self.cipher.is_none() || self.udp.is_none() {
+            drop(io, |s| &mut s.drop_transport);
             return Ok(());
         }
         let Some(sealed) = self.dave.encrypt_video(codec.dave(), &frame.data).map(std::borrow::Cow::into_owned) else {
-            return Ok(()); // E2EE call without a key yet: never send it in the clear
+            // E2EE call without a key yet: never send it in the clear.
+            let n = drop(io, |s| &mut s.drop_e2ee);
+            if n == 1 || n % 300 == 0 {
+                log::warn!("video: {n} frame(s) held back, no E2EE key to send with: {}", self.dave.describe());
+            }
+            return Ok(());
         };
-        let Some(vtx) = self.vtx.as_mut() else { return Ok(()) };
+        let Some(vtx) = self.vtx.as_mut() else {
+            let n = drop(io, |s| &mut s.drop_no_slot);
+            if n == 1 {
+                log::warn!("video: frames encoded but no video stream slot is open on this connection (ready streams: {})", self.ready_streams.len());
+            }
+            return Ok(());
+        };
         let pkts = vtx.packetize(codec, &sealed, frame.rtp_ts);
         let n = pkts.len();
         let bytes: usize = pkts.iter().map(|(_, p)| p.len()).sum();

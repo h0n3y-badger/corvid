@@ -180,3 +180,21 @@ mod tests {
         assert_eq!(parse_iso("2026-12-18T12:00:00.000000+00:00"), Some(1_797_595_200_000));
     }
 }
+
+/// A call timer: "0:42", "12:05", "1:02:09".
+pub fn call_duration(ms: i64) -> String {
+    let s = (ms.max(0) / 1000) as u64;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+#[cfg(test)]
+mod call_duration_tests {
+    #[test]
+    fn formats() {
+        assert_eq!(super::call_duration(42_000), "0:42");
+        assert_eq!(super::call_duration(725_999), "12:05");
+        assert_eq!(super::call_duration(3_729_000), "1:02:09");
+        assert_eq!(super::call_duration(-5), "0:00");
+    }
+}
