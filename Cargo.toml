@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/corvid-core", "crates/corvid"]
+members = ["crates/corvid-core", "crates/corvid", "crates/corvid-discord", "crates/corvid-voice", "crates/corvid-native", "crates/corvid-mods"]
 resolver = "3"
 
 [workspace.package]

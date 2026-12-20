@@ -1,0 +1,4 @@
+[toolchain]
+# gpui 0.3 needs >= 1.100 (std DropGuard).
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

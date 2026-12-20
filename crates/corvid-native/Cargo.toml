@@ -1,0 +1,46 @@
+[package]
+name = "corvid-native"
+description = "corvid's native GPU UI (GPUI)"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[[bin]]
+name = "corvid-native"
+path = "src/main.rs"
+
+[dependencies]
+corvid-core.workspace = true
+corvid-discord = { path = "../corvid-discord" }
+corvid-voice = { path = "../corvid-voice" }
+corvid-mods = { path = "../corvid-mods" }
+log.workspace = true
+env_logger.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+notify.workspace = true
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+gpui-component = "=1.0.0"
+anyhow = "1"
+async-channel = "2"
+parking_lot = "0.12"
+smallvec = "1"
+# Lottie stickers: parsed by velato, rasterized on the CPU (no GPU context).
+velato = { version = "0.13", default-features = false }
+vello_cpu = { version = "0.5", default-features = false, features = ["std", "u8_pipeline"] }
+zeroize = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
+libc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+qrcode = { version = "0.14", default-features = false }
+emojis = "0.6"
+toml = "0.8"
+sha2 = "0.10"
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11", "test-support"] }
+gpui_renderer_wgpu = { version = "=0.3.0" }

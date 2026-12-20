@@ -1,0 +1,46 @@
+[package]
+name = "corvid-voice"
+description = "Native Discord voice (Opus + DAVE) for corvid"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+corvid-discord = { path = "../corvid-discord" }
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+async-channel = "2"
+# Network: own voice gateway v8 + UDP driver (see docs/native.md "Voice").
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Transport encryption (same aead 0.5 generation davey uses).
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+# DAVE (MLS end-to-end encryption) and RTP/RTCP/IP discovery packets.
+davey = "0.2"
+discortp = { version = "0.6", default-features = false, features = ["pnet", "discord", "rtp", "rtcp", "demux"] }
+# Audio: system libopus, pure-Rust RNNoise, PipeWire through its Pulse server.
+opus2 = { version = "0.4", default-features = false, features = ["backend-libopus", "dynamic"] }
+nnnoiseless = { version = "0.5", default-features = false }
+libpulse-binding = "2.30"
+libpulse-simple-binding = "2.29"
+rtrb = "0.3"
+# Video (camera, Go Live): ffmpeg 9 libs (NVENC/NVDEC/x264/dav1d), screen
+# capture through the xdg-desktop-portal ScreenCast + a PipeWire stream.
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling"] }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avformat", "swscale"] }
+pipewire = { version = "0.10", features = ["v0_3_77"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast", "camera"] }
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+openmls = "0.8.1"
+openmls_basic_credential = "0.5"
+openmls_rust_crypto = "0.5.1"
+openmls_traits = "0.5"
+ring = "0.17"

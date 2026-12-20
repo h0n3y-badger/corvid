@@ -8,6 +8,41 @@ CEF is there for one reason: Discord voice/video requires DAVE end-to-end
 encryption, which needs Chromium's WebRTC encoded transforms (WebKitGTK's are
 unimplemented). Everything else is kept as small as possible.
 
+## corvid-native (GPUI, no Chromium)
+
+`corvid-native` is a second, fully native client: the UI is drawn on the GPU
+with [GPUI](https://www.gpui.rs/), and Discord's gateway, REST API, voice
+(Opus + DAVE end-to-end encryption), camera and screen share (Go Live,
+hardware H.264/AV1 encode) are implemented in Rust. No web page runs. See
+[docs/native.md](docs/native.md) for the design.
+
+- Chat: servers, DMs, threads, forums, replies, forwards, reactions,
+  stickers (incl. Lottie), custom emoji, markdown, search, pins, profiles
+  (mutual servers/friends), message logger, inline images/GIFs/videos
+  (libmpv) and YouTube/Twitch/Vimeo/Streamable embeds (yt-dlp).
+- Login by QR code or password (+ MFA). The token is stored only in your
+  Secret Service keyring (KWallet, GNOME Keyring, KeePassXC) or a
+  passphrase-encrypted file (Argon2id + XChaCha20-Poly1305); refuse both and
+  it lasts for the session only. Never plaintext, never in logs; the process
+  is non-dumpable.
+- It identifies as Discord's web client. A third-party client can still get
+  an account flagged: use at your own risk.
+
+Build and run (Rust toolchain pinned in `rust-toolchain.toml`; needs FFmpeg,
+PipeWire, libpulse, Opus, Wayland or X11 dev libraries; libmpv and yt-dlp at
+runtime for video):
+
+```sh
+cargo build --release -p corvid-native
+target/release/corvid-native            # --help for flags
+```
+
+**Offline sandbox:** `corvid-native --debug` runs against a fake server
+(servers, users, thousands of messages, simulated chatter) and never contacts
+Discord or touches your stored login. F12 opens a control panel;
+`--debug-cmd 'burst #general 100'` drives a running sandbox from a shell.
+Use it to try features without risking your account.
+
 ## What you get
 
 - **Voice, video, screen share** — Opus, VP8/VP9/AV1, DAVE; screen share via
@@ -94,6 +129,8 @@ unimplemented). Everything else is kept as small as possible.
   `~/.config/corvid/quick.css`. Both hot-reload on save. Remote `@import`s and
   images are fetched once by the host, cached, and inlined, so Discord's CSP
   doesn't block them and the page never talks to theme hosts.
+  Expensive `:has()` rules on the app's outer containers are evaluated by
+  corvid instead of Blink (same look, ~7 ms less per small page change).
 - **Private**
   - NoTrack plugin: Discord analytics, metrics and Sentry are switched off in
     the page; the host also answers telemetry endpoints locally (204) as a
@@ -142,7 +179,7 @@ CEF_PATH=~/.local/share/cef scripts/install.sh   # tests, release build, install
 - `cargo test -p corvid-core` — host unit tests.
 - Live, read-only checks in the real client (send nothing):
   `corvid --smoke-js=tests/live-plugins.js`, `tests/live-fakenitro.js`,
-  `tests/live-settings-entry.js`; `tests/themes.sh`; `tests/bench.sh`.
+  `tests/live-settings-entry.js`; `tests/themes.sh`; `tests/has-watch.sh`; `tests/bench.sh`.
 - `tests/adblock.sh [bin] [video ids]` — YouTube embeds framed by discord.com
   (scratch profile, no login), blocker off then on: ad keys in the player
   response, ad shown, playback. `tests/adblock-inject.sh` — the HTML
@@ -182,3 +219,9 @@ Third-party code and data used by the ad blocker:
   machine. None of it is compiled into corvid or kept in this repository.
   `scripts/ublock-resources.mjs` is corvid's own (MIT) converter.
 - Its other new dependencies are MIT and/or Apache-2.0.
+
+corvid-native's dependencies are MIT and/or Apache-2.0, except `hpke-rs`
+(used by DAVE encryption) and `option-ext`, which are MPL-2.0 and used
+unmodified from crates.io (same terms as adblock-rust above), and
+`ffmpeg-next` (WTFPL). FFmpeg, PipeWire, libpulse and Opus are system
+libraries linked at runtime and are not part of this repository.

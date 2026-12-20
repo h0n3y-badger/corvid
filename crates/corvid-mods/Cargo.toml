@@ -1,0 +1,15 @@
+[package]
+name = "corvid-mods"
+description = "corvid's mods for the native client: FakeNitro, ClearURLs, AnonymiseFileNames"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+corvid-discord = { path = "../corvid-discord" }
+corvid-core.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+regex = "1"
+rand.workspace = true
+url.workspace = true

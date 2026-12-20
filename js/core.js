@@ -58,6 +58,7 @@
                 G.document.adoptedStyleSheets = G.document.adoptedStyleSheets.filter(x => x !== s);
                 sheets.delete(id);
             }
+            if (isUserCss(id)) tameHas(id, null);
             return;
         }
         if (!s) {
@@ -67,7 +68,139 @@
             adopt(s);
         }
         try { s.replaceSync(String(text)); } catch (e) { err("css", id, e); }
+        if (isUserCss(id)) tameHas(id, s);
     }
+    // ------------------------------------------------------------ theme :has()
+    // Blink re-checks A:has(X) whenever anything X could match changes inside
+    // A, then restyles much of A. With A around the whole app that is ~7 ms
+    // per small DOM change (0.2 ms without; tests/has-watch.sh). So for user
+    // CSS, where :has() sits on an ancestor of what is styled (A:has(X) B) or
+    // on a page root, we evaluate it here, at most once per frame, and the rule
+    // reads an attribute:  A:where([attr]):is(*, X) B  (:is keeps the
+    // specificity, * makes it always match).
+    const HAS_ATTR = "data-h" + Math.random().toString(36).slice(2, 8) + "-";
+    const HAS_ROOT = /(^|[\s>+~])(:root|html|body|#app-mount)[^\s>+~]*$/;
+    // Only structural pseudo-classes: an observer can't see :hover and co.
+    const HAS_PSEUDO = /^(is|where|not|root|empty|(first|last|only)-(child|of-type)|nth-(last-)?(child|of-type))$/;
+    const hasSheets = new Map(); // sheet id -> [selector]
+    const hasAttrs = new Map(); // selector -> attribute, kept for good
+    const hasMarked = new Map(); // selector -> Set of marked elements
+    let hasObserver = null, hasQueued = false, hasNext = 0;
+
+    /** Index of the first top-level character in s (from i) that test accepts, or s.length. */
+    function cssScan(s, i, test) {
+        let depth = 0, quote = "";
+        for (; i < s.length; i++) {
+            const c = s[i];
+            if (c === "\\") { i++; continue; }
+            if (quote) { if (c === quote) quote = ""; continue; }
+            if (!depth && test(c, i)) return i;
+            if (c === '"' || c === "'") quote = c;
+            else if (c === "(" || c === "[") depth++;
+            else if (c === ")" || c === "]") depth--;
+        }
+        return i;
+    }
+    function cssSplit(s) {
+        const out = [];
+        for (let i = 0; i <= s.length;) {
+            const e = cssScan(s, i, c => c === ",");
+            out.push(s.slice(i, e).trim());
+            i = e + 1;
+        }
+        return out;
+    }
+    const bare = s => s.replace(/\\./g, "_").replace(/"[^"]*"|'[^']*'/g, "");
+    const observable = s => !/::/.test(bare(s)) && [...bare(s).matchAll(/:([\w-]+)/g)].every(m => HAS_PSEUDO.test(m[1]));
+
+    /** One complex selector; parent = what & stands for. Pushes to found. */
+    function rewriteHas(sel, parent, found) {
+        const at = cssScan(sel, 0, (c, i) => c === ":" && sel.startsWith(":has(", i));
+        if (at === sel.length) return sel;
+        const close = cssScan(sel, at + 5, c => c === ")");
+        const anchor = sel.slice(0, at), arg = sel.slice(at + 5, close), rest = sel.slice(close + 1);
+        const after = rest.slice(cssScan(rest, 0, c => /[\s>+~]/.test(c))).trim();
+        const inside = after !== "" && !/^[+~]/.test(after);
+        const full = s => s.replaceAll("&", () => parent);
+        const nested = parent && !bare(anchor + arg).includes("&");
+        if (!(inside || HAS_ROOT.test(anchor)) || nested || (!parent && bare(anchor + arg).includes("&"))
+            || !anchor.trim() || /[\s>+~]$/.test(anchor) || bare(rest).includes(":has(") || !observable(full(anchor)) || !observable(full(arg))) return sel;
+        const query = full(anchor) + ":has(" + full(arg) + ")";
+        try { G.document.createDocumentFragment().querySelector(query); } catch { return sel; }
+        if (!hasAttrs.has(query)) hasAttrs.set(query, HAS_ATTR + hasAttrs.size);
+        found.push(query);
+        const weight = cssSplit(arg).map(a => a.replace(/^[>+~]\s*/, "")).join(", ");
+        return anchor + ":where([" + hasAttrs.get(query) + "]):is(*, " + weight + ")" + rest;
+    }
+    function rewriteHasRules(rules, parent, found) {
+        for (const r of rules) {
+            const sel = r.selectorText;
+            if (typeof sel !== "string") {
+                if (r.cssRules && r.constructor.name !== "CSSScopeRule") rewriteHasRules(r.cssRules, parent, found);
+                continue;
+            }
+            const parts = cssSplit(sel);
+            if (sel.includes(":has(")) {
+                const mine = [], next = parts.map(p => rewriteHas(p, parent, mine)).join(", ");
+                if (mine.length) {
+                    r.selectorText = next;
+                    if (r.selectorText !== sel) found.push(...mine);
+                }
+            }
+            if (r.cssRules?.length) {
+                const own = parent ? parts.map(p => bare(p).includes("&") ? p.replaceAll("&", () => parent) : parent + " " + p) : parts;
+                rewriteHasRules(r.cssRules, ":is(" + own.join(", ") + ")", found);
+            }
+        }
+    }
+    function evalHas() {
+        for (const [query, old] of hasMarked) {
+            const attr = hasAttrs.get(query), now = new Set(G.document.querySelectorAll(query));
+            for (const el of old) if (!now.has(el)) el.removeAttribute(attr);
+            for (const el of now) if (!old.has(el)) el.setAttribute(attr, "");
+            hasMarked.set(query, now);
+        }
+    }
+    // At once when quiet; under a stream of changes at most ~5% of the time.
+    function hasFrame() {
+        const t = performance.now();
+        if (t < hasNext) return void requestAnimationFrame(hasFrame);
+        hasQueued = false;
+        evalHas();
+        const end = performance.now();
+        hasNext = end + 20 * (end - t);
+    }
+    function watchHas(id, queries) {
+        if (!queries.length && !hasSheets.has(id)) return;
+        queries.length ? hasSheets.set(id, queries) : hasSheets.delete(id);
+        const live = new Set([...hasSheets.values()].flat());
+        for (const [query, els] of hasMarked) {
+            if (live.has(query)) continue;
+            for (const el of els) el.removeAttribute(hasAttrs.get(query));
+            hasMarked.delete(query);
+        }
+        for (const query of live) if (!hasMarked.has(query)) hasMarked.set(query, new Set());
+        hasObserver?.disconnect();
+        hasObserver = null;
+        if (!live.size) return;
+        const attrs = new Set(["class", "id"]);
+        for (const query of live) for (const m of query.matchAll(/\[\s*([\w-]+)/g)) attrs.add(m[1]);
+        hasObserver = new MutationObserver(() => {
+            if (hasQueued) return;
+            hasQueued = true;
+            requestAnimationFrame(hasFrame); // runs before the changes are painted
+        });
+        hasObserver.observe(G.document, { subtree: true, childList: true, attributes: true, attributeFilter: [...attrs] });
+        evalHas();
+    }
+    /** Rewrite the sheet's expensive :has() rules. Never costs the user their CSS. */
+    function tameHas(id, sheet) {
+        const found = [];
+        try { if (sheet) rewriteHasRules(sheet.cssRules, "", found); } catch (e) { err("css :has", id, e); }
+        watchHas(id, found);
+    }
+    const isUserCss = id => id === "quickcss" || id.startsWith("theme:");
+
     for (const [id, text] of cfg.css ?? []) pendingSheets.push([id, text]);
     for (const [id, text] of pendingSheets) setCss(id, text);
 
@@ -732,7 +865,7 @@
         },
         openExternal: url => native("open.external", { url }),
         // internals for tests and the settings UI
-        _internal: { writeBootCache, patches, stats, intlHash, canonMatch, patchModules, get ready() { return ready; } },
+        _internal: { hasMarked, hasAttrs, writeBootCache, patches, stats, intlHash, canonMatch, patchModules, get ready() { return ready; } },
     });
     // A real getter (Object.assign would have copied the value once).
     Object.defineProperty(corvid, "flux", { get: () => flux, enumerable: true });
